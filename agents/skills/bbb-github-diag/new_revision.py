@@ -21,24 +21,32 @@ def main():
     old, new = args
     if os.path.exists(new):
         sys.exit('%s exists: a revision is never overwritten here' % new)
-    s = open(old, encoding='utf-8').read()
+    out, log = make(open(old, encoding='utf-8').read(), '--keep-new' in sys.argv)
+    print('%s -> %s: %s' % (old, new, log[0]))
+    for ln in log[1:]:
+        print(ln)
+    open(new, 'w', encoding='utf-8').write(out)
+    print('next: refresh_meta.py ... --apply, then check_diag.py %s %s' % (new, old))
+
+
+PILL = re.compile(r'\n?<g transform="rotate\(-45 [\d.]+ [\d.]+\)">\s*<rect [^>]*fill="#ff2a2a"[^>]*/>\s*<text class="pill"[^>]*>new</text>\s*</g>')
+
+
+def make(s, keep_new=False):
+    """The new revision of the diagram text s, in memory (lineage.py calls it): the `new` pills dropped (kept with keep_new), the page
+    scripts and the header as the skill has them now. Returns (text, log lines)."""
     # a `new` pill: <g transform="rotate(-45 cx cy)"> rect + text "new" </g>, inside a box group
-    pat = re.compile(r'\n?<g transform="rotate\(-45 [\d.]+ [\d.]+\)">\s*<rect [^>]*fill="#ff2a2a"[^>]*/>\s*<text class="pill"[^>]*>new</text>\s*</g>')
-    if '--keep-new' in sys.argv:
-        out, n = s, 0
-        print('%s -> %s: the %d new pills of the old file are kept' % (old, new, len(pat.findall(s))))
+    if keep_new:
+        out, log = s, ['the %d new pills of the old file are kept' % len(PILL.findall(s))]
     else:
-        out, n = pat.subn('', s)
-        print('%s -> %s: %d new pills dropped' % (old, new, n))
+        out, n = PILL.subn('', s)
+        log = ['%d new pills dropped' % n]
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import refresh_scripts                                    # the find box and click highlight as the skill has them now
     out = refresh_scripts.refresh(out)
     import draw                                               # no lines on which way arrows run (header, legend)
     out, tidy = draw.set_header(out, None)
-    for ln in tidy:
-        print(ln)
-    open(new, 'w', encoding='utf-8').write(out)
-    print('next: refresh_meta.py ... --apply, then check_diag.py %s %s' % (new, old))
+    return out, log + list(tidy)
 
 
 if __name__ == '__main__':

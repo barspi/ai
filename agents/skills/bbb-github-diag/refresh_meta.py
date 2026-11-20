@@ -52,6 +52,16 @@ def discover(repo, svg_text, live, since, meta):
     if r.returncode:
         sys.exit('gh failed: ' + r.stderr.strip())
     items = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
+    for ln in discover_lines(svg_text, live, since, meta, items):
+        print(ln)
+
+
+def discover_lines(svg_text, live, since, meta, items):
+    """discover()'s report from items already read ({number, title, body, state, pr, merged, created, closed, user}): one line per
+    item created, closed or merged since `since` that is not a box and names a box or is named by one; then the same-area groups
+    and the counts. lineage.py gets the items from its one GraphQL search."""
+    out = []
+    emit = out.append
     boxset = {n for n in live}
     box_text = {}
     for m in re.finditer(r'<g id="n(\d+)"[^>]*>(.*?)</g>', svg_text, flags=re.S):
@@ -62,7 +72,7 @@ def discover(repo, svg_text, live, since, meta):
             if x.strip():
                 area.setdefault(x.strip(), set()).add(n)
     ignored = svgmeta.ignored_nums(meta)
-    print('--- created, closed or merged since %s, not boxes ---' % since)
+    emit('--- created, closed or merged since %s, not boxes ---' % since)
     n_old = n_ign = n_none = 0
     same_area = {}
     for it in items:
@@ -82,7 +92,7 @@ def discover(repo, svg_text, live, since, meta):
         shared = [t for t in tags if t in area]
         st = 'merged' if it['merged'] else it['state']
         if names or named_by:
-            print('#%d %s %s by %s: %s | names boxes %s | named by boxes %s' % (
+            emit('#%d %s %s by %s: %s | names boxes %s | named by boxes %s' % (
                 n, 'PR' if it['pr'] else 'ISSUE', st, it['user'], (it['title'] or '')[:90], names or '-', named_by or '-'))
         elif shared:
             for t in shared:
@@ -90,8 +100,9 @@ def discover(repo, svg_text, live, since, meta):
         else:
             n_none += 1
     for t, ns in sorted(same_area.items()):
-        print('same area only (%s, no link): %s' % (t, ' '.join('#%d' % x for x in sorted(ns))))
-    print('%d unrelated, %d only commented/edited, %d ignored (decided not drawn).' % (n_none, n_old, n_ign))
+        emit('same area only (%s, no link): %s' % (t, ' '.join('#%d' % x for x in sorted(ns))))
+    emit('%d unrelated, %d only commented/edited, %d ignored (decided not drawn).' % (n_none, n_old, n_ign))
+    return out
 
 def fetch_texts(owner, name, nums):
     """ONE GraphQL call: the text of each item in nums, {n: [body, last 5 comments ...]} ({} when nums is empty)."""
@@ -99,10 +110,7 @@ def fetch_texts(owner, name, nums):
         return {}
     q = 'query{repository(owner:"%s",name:"%s"){%s}}' % (owner, name, ' '.join(
         'i%d:issueOrPullRequest(number:%d){... on Issue{body comments(last:5){nodes{body}}} ... on PullRequest{body comments(last:5){nodes{body}}}}' % (n, n) for n in nums))
-    r = subprocess.run(['gh', 'api', 'graphql', '-f', 'query=' + q], capture_output=True, text=True)
-    if r.returncode:
-        sys.exit('gh failed: ' + r.stderr.strip())
-    d = json.loads(r.stdout)['data']['repository']
+    d = gql(q, 'texts', len(nums))['repository']
     return {n: [(d.get('i%d' % n) or {}).get('body') or ''] + [c.get('body') or '' for c in ((d.get('i%d' % n) or {}).get('comments') or {}).get('nodes', [])]
             for n in nums}
 
@@ -116,61 +124,150 @@ def local_day(ts):
     return datetime.datetime.fromisoformat(ts.replace('Z', '+00:00')).astimezone().date().isoformat()
 
 
+GH_CALLS = []              # (what, seconds, items) of every GitHub call this process made: lineage.py reports them
+GH_TIMEOUT = 120           # s: one GitHub call that takes longer is stopped (a hung call once held a run for 44 min)
+GH_RETRIES = 2             # a call that fails (HTTP 502/504, a timeout) is tried this many more times
+
+
+def gql(q, what='graphql', items=0):
+    """One GitHub GraphQL call through gh: the `data` of the answer. A call that fails or passes GH_TIMEOUT is retried GH_RETRIES
+    times; then the process stops. Each call is timed into GH_CALLS."""
+    import time
+    err = ''
+    for attempt in range(GH_RETRIES + 1):
+        t = time.perf_counter()
+        try:
+            out = subprocess.run(['gh', 'api', 'graphql', '-f', 'query=' + q], capture_output=True, text=True, timeout=GH_TIMEOUT)
+            ok, err = out.returncode == 0, out.stderr.strip()
+        except subprocess.TimeoutExpired:
+            ok, err = False, 'no answer in %ds' % GH_TIMEOUT
+        GH_CALLS.append((what + ('' if not attempt else ' (try %d)' % (attempt + 1)), time.perf_counter() - t, items))
+        if ok:
+            return json.loads(out.stdout)['data']
+    sys.exit('gh failed (%s): %s' % (what, err))
+
+
+def record_of(d):
+    """The record a box keeps in data-github, from one issueOrPullRequest node with FIELDS; {'missing': True} for none."""
+    if not d:
+        return {'missing': True}
+    pr = d['__typename'] == 'PullRequest'
+    authors = []
+    if pr:
+        for c in d['commits']['nodes']:
+            for a in c['commit']['authors']['nodes']:
+                who = (a['user'] or {}).get('login') or a.get('name')      # no GitHub login: the git author's name
+                if who and who not in authors:
+                    authors.append(who)
+    nums_of = lambda key: sorted(x['number'] for x in d[key]['nodes']) if d.get(key) else []
+    rel = {'closes': nums_of('closingIssuesReferences')} if pr else {
+        'parent': (d['parent'] or {}).get('number'), 'children': nums_of('subIssues'), 'blockedBy': nums_of('blockedBy'),
+        'blocking': nums_of('blocking'), 'closedBy': nums_of('closedByPullRequestsReferences')}
+    rec = {
+        'rel': rel,
+        'kind': 'PR' if pr else 'ISSUE', 'title': d['title'], 'updatedAt': d['updatedAt'],
+        'state': 'merged' if pr and d['merged'] else 'draft' if pr and d['state'] == 'OPEN' and d['isDraft'] else d['state'].lower(),
+        'opener': (d['author'] or {}).get('login', '?'),
+        'assignees': [] if pr else [a['login'] for a in d['assignees']['nodes']],
+        'labels': [x['name'] for x in (d.get('labels') or {}).get('nodes', [])],      # searchable in the find box (find-box.js)
+        'comments': d['comments']['totalCount'], 'reviews': d['reviews']['totalCount'] if pr else 0,
+        'mergeSha': d['mergeCommit']['oid'][:9] if pr and d.get('mergeCommit') else '',
+        'mergedBy': (d.get('mergedBy') or {}).get('login', '') if pr else '',
+        'authors': authors,
+        'createdAt': local_day(d.get('createdAt')),
+        'closedAt': local_day(d.get('closedAt')), 'mergedAt': local_day(d.get('mergedAt')) if pr else '',
+    }
+    if not pr and d['state'] == 'CLOSED':          # why it was closed: GitHub's reason and what closed it (rules.close_verdict)
+        ev = ((d.get('timelineItems') or {}).get('nodes') or [{}])[-1] or {}
+        c = ev.get('closer') or {}
+        rec['stateReason'] = d.get('stateReason') or ''
+        rec['closer'] = ({'pr': c['number'], 'merged': c['merged']} if c.get('__typename') == 'PullRequest' else
+                             {'commit': c['abbreviatedOid']} if c.get('__typename') == 'Commit' else {})
+        canon = ((((d.get('dup') or {}).get('nodes') or [{}])[-1] or {}).get('canonical') or {}).get('number')
+        if canon:                                  # GitHub's own "marked as duplicate of #N"
+            rec['duplicateOf'] = canon
+    return rec
+
+
+def head_of(data, run_start):
+    """{sha, branch, read} of the default branch's head from a query's `head:defaultBranchRef{name target{oid}}`, or None."""
+    hb = data.get('head') or {}
+    return {'sha': hb['target']['oid'], 'branch': hb['name'], 'read': run_start} if hb.get('target') else None
+
+
 def fetch_records(owner, name, nums, run_start=None):
     """ONE GraphQL call: the record of each item in nums (what a box keeps in data-github) and the default branch head.
     Returns (live {n: record, or {'missing': True}}, head {sha, branch, read} or None)."""
-    q ='query{repository(owner:"%s",name:"%s"){head:defaultBranchRef{name target{oid}} %s}}' % (
+    q = 'query{repository(owner:"%s",name:"%s"){head:defaultBranchRef{name target{oid}} %s}}' % (
         owner, name, ' '.join('i%d:issueOrPullRequest(number:%d){%s}' % (n, n, FIELDS) for n in nums))
-    out = subprocess.run(['gh', 'api', 'graphql', '-f', 'query=' + q], capture_output=True, text=True)
-    if out.returncode:
-        sys.exit('gh failed: ' + out.stderr.strip())
-    data = json.loads(out.stdout)['data']['repository']
-    hb = data.get('head') or {}      # the same call: the default branch and its head commit, for "Facts as of <commit> / <branch>"
-    head = {'sha': hb['target']['oid'], 'branch': hb['name'], 'read': run_start} if hb.get('target') else None
+    data = gql(q, 'records', len(nums))['repository']
+    return {n: record_of(data.get('i%d' % n)) for n in nums}, head_of(data, run_start)
 
-    live = {}
+
+def enrich(live, texts, decided, nums):
+    """What the texts settle in the records: why a closed issue was closed (rules.close_verdict), what replaced a closed PR, a
+    duplicate named in the text. Edits live in place."""
+    import rules
     for n in nums:
-        d = data.get('i%d' % n)
-        if not d:
-            live[n] = {'missing': True}
-            continue
-        pr = d['__typename'] == 'PullRequest'
-        authors = []
-        if pr:
-            for c in d['commits']['nodes']:
-                for a in c['commit']['authors']['nodes']:
-                    who = (a['user'] or {}).get('login') or a.get('name')      # no GitHub login: the git author's name
-                    if who and who not in authors:
-                        authors.append(who)
-        nums_of = lambda key: sorted(x['number'] for x in d[key]['nodes']) if d.get(key) else []
-        rel = {'closes': nums_of('closingIssuesReferences')} if pr else {
-            'parent': (d['parent'] or {}).get('number'), 'children': nums_of('subIssues'), 'blockedBy': nums_of('blockedBy'),
-            'blocking': nums_of('blocking'), 'closedBy': nums_of('closedByPullRequestsReferences')}
-        live[n] = {
-            'rel': rel,
-            'kind': 'PR' if pr else 'ISSUE', 'title': d['title'], 'updatedAt': d['updatedAt'],
-            'state': 'merged' if pr and d['merged'] else 'draft' if pr and d['state'] == 'OPEN' and d['isDraft'] else d['state'].lower(),
-            'opener': (d['author'] or {}).get('login', '?'),
-            'assignees': [] if pr else [a['login'] for a in d['assignees']['nodes']],
-            'labels': [x['name'] for x in (d.get('labels') or {}).get('nodes', [])],      # searchable in the find box (find-box.js)
-            'comments': d['comments']['totalCount'], 'reviews': d['reviews']['totalCount'] if pr else 0,
-            'mergeSha': d['mergeCommit']['oid'][:9] if pr and d.get('mergeCommit') else '',
-            'mergedBy': (d.get('mergedBy') or {}).get('login', '') if pr else '',
-            'authors': authors,
-            'createdAt': local_day(d.get('createdAt')),
-            'closedAt': local_day(d.get('closedAt')), 'mergedAt': local_day(d.get('mergedAt')) if pr else '',
-        }
-        if not pr and d['state'] == 'CLOSED':          # why it was closed: GitHub's reason and what closed it (rules.close_verdict)
-            ev = ((d.get('timelineItems') or {}).get('nodes') or [{}])[-1] or {}
-            c = ev.get('closer') or {}
-            live[n]['stateReason'] = d.get('stateReason') or ''
-            live[n]['closer'] = ({'pr': c['number'], 'merged': c['merged']} if c.get('__typename') == 'PullRequest' else
-                                 {'commit': c['abbreviatedOid']} if c.get('__typename') == 'Commit' else {})
-            canon = ((((d.get('dup') or {}).get('nodes') or [{}])[-1] or {}).get('canonical') or {}).get('number')
-            if canon:                                  # GitHub's own "marked as duplicate of #N"
-                live[n]['duplicateOf'] = canon
+        v, why = rules.close_verdict(live[n], texts.get(n), decided.get(n))
+        if v:
+            live[n]['closeVerdict'] = [v, why]
+        if n in texts and rules.replaced_by(texts[n]):
+            live[n]['replacedBy'] = rules.replaced_by(texts[n])
+        if n in texts and not live[n].get('duplicateOf') and rules.duplicate_of(texts[n]):
+            live[n]['duplicateOf'] = rules.duplicate_of(texts[n])
 
-    return live, head
+
+def apply_live(text, live, texts, touched, old0, head, repo):
+    """refresh_meta.py --apply on a diagram in memory: pills, colours, notes, the header (svg_state.apply, draw.set_header), arrows
+    GitHub no longer has taken out and the relations a box GitHub changed (touched) now has drawn (relate.py; add_nodes.add in this
+    process), labels placed again on arrows a taller box made shorter. old0 {n: record at the last refresh}. Returns (text, log,
+    lines that need a human)."""
+    import add_nodes, contextlib, io
+    import svg_state
+    text, log, rep = svg_state.apply(text, live, repo)
+    import draw             # the header says which commit of which branch the facts were read against; no lines on arrow direction
+    text, hlog = draw.set_header(text, repo, (head or {}).get('sha'), (head or {}).get('branch'))
+    log += hlog
+    # a box whose updatedAt changed may have new relations on GitHub: the ones with a box at the other end are drawn (relate.py)
+    import relate
+    tt = {n: texts[n] for n in touched if n in texts}
+    out = relate.dropped(text, old0, live, touched, tt, repo)          # a link GitHub no longer has ("unblocked"): its arrow goes
+    if out:
+        import move, hops
+        lines = text.split('\n')
+        gone = set()
+        for i, ln in enumerate(lines):
+            at = svgmeta.is_arrow(ln) and svgmeta.arrow_of(ln)
+            if at and at in out:
+                gone |= set(move.take_out(lines, i))
+        text = '\n'.join(l for k, l in enumerate(lines) if k not in gone)
+        text, _, _ = hops.add_hops(text)
+        log += ['arrow taken out: #%d %s #%d (GitHub no longer has that link, and the text does not say it)' % (a, k, b) for a, b, k in out]
+    want, rrep = relate.missing(text, live, touched, tt, repo)
+    from_text = {ln for ln in rrep if ln.startswith('drawn from the text: ')}
+    rep += [ln for ln in rrep if ln not in from_text]            # the rest needs a human (another word drawn, nopath, a mention)
+    if want:                                       # drawn in this process: add_nodes.add on the text in memory
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                text2 = add_nodes.add(text, {'repo': repo, 'boxes': [], 'arrows': [{'from': a, 'to': b, 'kind': k} for a, b, k in want]})
+        except SystemExit as e:
+            rep.append('new relations not drawn (add_nodes.add stopped): %s' % e)
+        else:
+            text = text2
+            said = {re.match(r'drawn from the text: #(\d+) (.+?) #(\d+) \((.*)\)$', ln).groups(): ln for ln in from_text}
+            said = {(int(f), int(t), k): why for (f, k, t, why) in said}
+            log += ['arrow drawn: #%d %s #%d (%s)' % (a, k, b, said.get((a, b, k), 'a new link on GitHub')) for a, b, k in want]
+            rep += [ln[len('PROBLEM '):] for ln in buf.getvalue().splitlines() if ln.startswith('PROBLEM')]
+    if any('taller' in ln or 'box +' in ln or 'box -' in ln for ln in log):     # a box grew: the arrows into its bottom got shorter
+        import model
+        text, moved, bad = model.relabel(text, hop_pad=20)
+        if moved:
+            log.append('labels placed again on arrows a taller box made shorter: %d' % moved)
+        rep += ['label near (%d,%d): %s' % b for b in bad]
+
+    return text, log, rep
 
 
 def main():
@@ -211,64 +308,10 @@ def main():
     touched = [n for n in nums if not live[n].get('missing') and (old0.get(n) or {}).get('updatedAt') != live[n].get('updatedAt')]
     unsettled += [n for n in touched if n not in unsettled]
     texts = fetch_texts(owner, name, unsettled)
-    for n in nums:
-        v, why = rules.close_verdict(live[n], texts.get(n), decided.get(n))
-        if v:
-            live[n]['closeVerdict'] = [v, why]
-        if n in texts and rules.replaced_by(texts[n]):
-            live[n]['replacedBy'] = rules.replaced_by(texts[n])
-        if n in texts and not live[n].get('duplicateOf') and rules.duplicate_of(texts[n]):
-            live[n]['duplicateOf'] = rules.duplicate_of(texts[n])
+    enrich(live, texts, decided, nums)
 
     if opts.apply:          # local text edits on the boxes (see svg_state.py); no layout work, no rebuild
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import svg_state
-        text, log, rep = svg_state.apply(text, live, repo)
-        import draw             # the header says which commit of which branch the facts were read against; no lines on arrow direction
-        text, hlog = draw.set_header(text, repo, (head or {}).get('sha'), (head or {}).get('branch'))
-        log += hlog
-        # a box whose updatedAt changed may have new relations on GitHub: the ones with a box at the other end are drawn (relate.py)
-        import relate
-        tt = {n: texts[n] for n in touched if n in texts}
-        out = relate.dropped(text, old0, live, touched, tt, repo)          # a link GitHub no longer has ("unblocked"): its arrow goes
-        if out:
-            import move, hops
-            lines = text.split('\n')
-            gone = set()
-            for i, ln in enumerate(lines):
-                at = svgmeta.is_arrow(ln) and svgmeta.arrow_of(ln)
-                if at and at in out:
-                    gone |= set(move.take_out(lines, i))
-            text = '\n'.join(l for k, l in enumerate(lines) if k not in gone)
-            text, _, _ = hops.add_hops(text)
-            log += ['arrow taken out: #%d %s #%d (GitHub no longer has that link, and the text does not say it)' % (a, k, b) for a, b, k in out]
-        want, rrep = relate.missing(text, live, touched, tt, repo)
-        from_text = {ln for ln in rrep if ln.startswith('drawn from the text: ')}
-        rep += [ln for ln in rrep if ln not in from_text]            # the rest needs a human (another word drawn, nopath, a mention)
-        if want:
-            fd, tmp_svg = tempfile.mkstemp(suffix='.svg')
-            fs, tmp_spec = tempfile.mkstemp(suffix='.json')
-            with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                f.write(text)
-            with os.fdopen(fs, 'w', encoding='utf-8') as f:
-                json.dump({'repo': repo, 'boxes': [], 'arrows': [{'from': a, 'to': b, 'kind': k} for a, b, k in want]}, f)
-            r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'add_nodes.py'), tmp_svg, tmp_svg,
-                                tmp_spec], capture_output=True, text=True)
-            if r.returncode == 0:
-                text = open(tmp_svg, encoding='utf-8').read()
-                said = {re.match(r'drawn from the text: #(\d+) (.+?) #(\d+) \((.*)\)$', ln).groups(): ln for ln in from_text}
-                said = {(int(f), int(t), k): why for (f, k, t, why) in said}
-                log += ['arrow drawn: #%d %s #%d (%s)' % (a, k, b, said.get((a, b, k), 'a new link on GitHub')) for a, b, k in want]
-                rep += [ln[len('PROBLEM '):] for ln in r.stdout.splitlines() if ln.startswith('PROBLEM')]
-            else:
-                rep.append('new relations not drawn (add_nodes.py failed): %s' % (r.stderr.strip().splitlines() or ['?'])[-1])
-            os.unlink(tmp_svg); os.unlink(tmp_spec)
-        if any('taller' in ln or 'box +' in ln or 'box -' in ln for ln in log):     # a box grew: the arrows into its bottom got shorter
-            import model
-            text, moved, bad = model.relabel(text, hop_pad=20)
-            if moved:
-                log.append('labels placed again on arrows a taller box made shorter: %d' % moved)
-            rep += ['label near (%d,%d): %s' % b for b in bad]
+        text, log, rep = apply_live(text, live, texts, touched, old0, head, repo)
         open(svg, 'w').write(text)
         print('--- applied to %s (%d edits) ---' % (svg, len(log)))
         for ln in log:

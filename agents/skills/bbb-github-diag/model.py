@@ -138,9 +138,28 @@ def new_arrow(text, a, b, kind, sides=('*', '*')):
     return text[:k] + slot + '\n' + text[k:], Pending(a, b, kind, draw.arrow([(0, 0), (0, 0)], kind, a, b), slot, '', tuple(sides))
 
 
+START = {}                  # (a, b, kind) -> the arrow's path when the run began (start_paths); empty: the path before each reroute
+
+
+def start_paths(text):
+    """Remember the path of every arrow as the run begins (lineage.py: one process, one run). An arrow routed again is then compared
+    with that path, not with the one the step before left, so a run of pushes cannot make it crazier step by step."""
+    START.clear()
+    for ln in text.split('\n'):
+        at = svgmeta_arrow(ln) if ln.startswith('<path d="M') else None
+        if at:
+            START[at] = arrow_points(ln)
+
+
 def _old_path(p):
-    """The path a Pending arrow had before it was taken out (one routed again), or None for a new arrow."""
-    return arrow_points(p.line) if p.old else None
+    """The path to compare a Pending arrow routed again with: its path when the run began (START), else the one it had before it was
+    taken out; None for a new arrow."""
+    if not p.old:
+        return None
+    return START.get((p.a, p.b, p.kind)) or arrow_points(p.line)
+
+
+ROUTE_TIME = {}             # (a, b) -> [searches, seconds]: what each arrow cost the router in this process (lineage.py reports it)
 
 
 def _route_one(sc, p):
@@ -148,7 +167,14 @@ def _route_one(sc, p):
     crazier than its old path while a calmer candidate exists (route_labelled's old)."""
     if p.a not in sc.boxes or p.b not in sc.boxes:
         return None
-    return route.route_labelled(sc, p.a, p.b, p.kind, *p.sides, old=_old_path(p))
+    import time
+    t = time.perf_counter()
+    try:
+        return route.route_labelled(sc, p.a, p.b, p.kind, *p.sides, old=_old_path(p))
+    finally:
+        rt = ROUTE_TIME.setdefault((p.a, p.b), [0, 0.0])
+        rt[0] += 1
+        rt[1] += time.perf_counter() - t
 
 
 def _by_importance(items, sc):

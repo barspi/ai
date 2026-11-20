@@ -318,17 +318,26 @@ def main():
     if len(args) != 3:
         sys.exit(__doc__)
     src, out, spec_path = args
-    text = open(src, encoding='utf-8').read()
-    spec = json.load(open(spec_path, encoding='utf-8'))
+    records = {}
+    if snap:
+        records = {k: v for k, v in json.load(open(snap)).items() if isinstance(v, dict) and 'title' in v}
+    s = add(open(src, encoding='utf-8').read(), json.load(open(spec_path, encoding='utf-8')), records, src)
+    open(out, 'w', encoding='utf-8').write(s)
+    print('wrote %s' % out)
+    print('next: check_diag.py %s <previous revision>' % out)
+
+
+def add(text, spec, records=None, src='the diagram'):
+    """The work of this script on a diagram in memory (lineage.py calls it in its own process): the boxes and arrows of `spec` placed
+    and routed in `text`. records {str(num): GitHub record} for data-github. Prints what it does and a PROBLEM line for what it could
+    not do; stops (SystemExit) on a spec error. Returns the new text."""
     if not spec.get('repo'):
         sys.exit('the spec needs "repo": "owner/name" (the links of the new boxes point there)')
     sc, info = model.read(text)
     lines = info['lines']
     titles = dict(info['titles'])
-    records = {}
-    if snap:
-        records = {k: v for k, v in json.load(open(snap)).items() if isinstance(v, dict) and 'title' in v}
-        titles.update({k: v['title'] for k, v in records.items()})
+    records = dict(records or {})
+    titles.update({k: v['title'] for k, v in records.items()})
     for b in spec.get('boxes', []):
         titles[str(b['num'])] = b['title']
         if b['num'] in sc.boxes:
@@ -494,17 +503,16 @@ def main():
         for x, y, kind in nopath:
             svgmeta.add_nopath(meta, x, y, kind, 'no clean path when it was added')
         s = svgmeta.write(s, meta)
-    open(out, 'w', encoding='utf-8').write(s)
     used = {a['kind'] for a in spec.get('arrows', [])}
     missing = [k for k in used if '>%s<' % draw.esc(k) not in s]
     if missing:
         problems.append('the legend has no line for: %s (add one)' % ', '.join(missing))
-    print('wrote %s: %d boxes, %d arrows' % (out, len(spec.get('boxes', [])), len(drawn & new_pairs)))
+    print('added: %d boxes, %d arrows' % (len(spec.get('boxes', [])), len(drawn & new_pairs)))
     for p in dict.fromkeys(problems):
         print('PROBLEM', p)
     print('inflate: %d calls, %.3f s' % (frames.STATS['inflate'], frames.STATS['inflate_secs']))
     print(__import__('push').report(), end='')
-    print('next: check_diag.py %s <previous revision>' % out)
+    return s
 
 
 if __name__ == '__main__':
