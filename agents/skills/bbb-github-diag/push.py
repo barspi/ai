@@ -2,9 +2,10 @@
 """Make room by pushing boxes apart: the end-of-run step (model.finish) that leaves no arrow without a label, and that shortens an
 arrow which makes a long detour round a narrow gap. A box moves; it never stretches.
 
-    t = push_box(text, n, side, d)       box n moves d px towards `side` (right, left, bottom, top): a Pushed
-    text = make_room(text, only)         every arrow with no label (or a label that covers something) gets room for one
-    text = straighten(text, only)        every crazy arrow that a small push saves is routed short
+    p = push_box(doc, n, side, d)        box n moves d px towards `side` (right, left, bottom, top): a Pushed
+    make_room(doc, only)                 every arrow with no label (or a label that covers something) gets room for one
+    straighten(doc, only)                every crazy arrow that a small push saves is routed short
+    (doc: dom.Doc, changed in place; a candidate push is made on a copy and kept with doc.take)
     only: a set of (a, b), the arrows the script routed in this call (model.finish); None: every arrow (model.py tidy)
 
 push_box, the cascade. The picture is turned so that `side` is the bottom (frames._TURN), so one rule serves the four sides. The
@@ -35,11 +36,11 @@ touched.
 
 usage: push.py selftest
 """
-import math, os, re, sys, tempfile, time
+import math, os, sys, tempfile, time
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from typing import NamedTuple
-import collapse, draw, frames, route
+from typing import NamedTuple, Any
+import dom, draw, frames, route
 
 GAP = 28.0                  # px a pushed box keeps from the next one when no arrow runs between them (move.GAP)
 PUSH_STEPS = (5, 20, 40)    # px over the label's shortfall: the pushes tried at one end
@@ -54,7 +55,7 @@ DEPTH = {'n': 0}            # > 0 while a push routes what it cut: model.finish 
 
 
 class Pushed(NamedTuple):
-    text: str
+    doc: Any                # the document the push was made in (a copy: _apply), or the caller's (push_box)
     moved: dict             # box -> (dx, dy); a pushed frame moves with all it holds, its boxes are here
     grown: list             # (frame title, side, px) of every frame grown
     cut: set                # (a, b, kind) of the arrows to route again
@@ -124,17 +125,13 @@ def reattach(pts, end, vec):
     return new if _seg_ok(pts, new) else None
 
 
-def _path_line(line, pts):
-    return re.sub(r'd="[^"]*"', 'd="M%s"' % ' L'.join('%s,%s' % (draw.fmt(x), draw.fmt(y)) for x, y in pts), line, count=1)
-
-
-def push_box(text, n, side, d):
-    """Box n, or the frame n = ('f', k) (k: its place among the frames of collapse.parse), moves d px towards `side`; what it would
-    hit moves too (module docstring). Returns a Pushed."""
+def push_box(doc, n, side, d):
+    """Box n, or the frame n = ('f', k) (k: its place among doc.frames()), moves d px towards `side`; what it would hit moves too
+    (module docstring). Changes doc; returns a Pushed."""
     import model
-    lines, box, pop, fr = collapse.parse(text)
-    rects = [frames._rect(f) for f in fr]
-    boxes = {m: frames._rect(b) for m, b in box.items()}
+    fr = doc.frames()
+    rects = [dom.frame_rect(f) for f in fr]
+    boxes = doc.box_rects()
     parent = {k: _innermost(rects, rects[k], skip=k) for k in range(len(rects))}
     start = n if isinstance(n, tuple) else ('b', n)
     home = parent[n[1]] if isinstance(n, tuple) else _innermost(rects, boxes[n])
@@ -142,10 +139,9 @@ def push_box(text, n, side, d):
     blocks = {('b', m): turn(r) for m, r in boxes.items() if _innermost(rects, r) == home}
     blocks.update({('f', k): turn(rects[k]) for k in range(len(rects)) if parent[k] == home})
     lanes = []
-    for ln in lines:
-        if ln.startswith('<path d="M') and 'marker-end' in ln:
-            tp = [_turn_pt(side, p) for p in route.straight(model.arrow_points(ln))]
-            lanes += [(p[1], min(p[0], q[0]), max(p[0], q[0])) for p, q in zip(tp, tp[1:]) if abs(p[1] - q[1]) < .01]
+    for p in doc.arrows():
+        tp = [_turn_pt(side, q) for q in route.straight(dom.points(p))]
+        lanes += [(q[1], min(q[0], r[0]), max(q[0], r[0])) for q, r in zip(tp, tp[1:]) if abs(q[1] - r[1]) < .01]
     shift = cascade(blocks, start, d, lanes)
     way = frames._WAY[side]
     moves, fmoves = {}, {}
@@ -166,43 +162,38 @@ def push_box(text, n, side, d):
             pad = min(c[1] + c[3] - (q[1] + q[3]), frames.BOTTOM_PAD)
             need = max(need, q[1] + q[3] + s + pad - (c[1] + c[3]))
     disp = sum(abs(v[0]) + abs(v[1]) for v in moves.values())
-    fnames = tuple((frames.name_of(text, rects[k]), v[0], v[1]) for k, v in sorted(fmoves.items()))
+    fnames = tuple((frames.name_of(doc, rects[k]), v[0], v[1]) for k, v in sorted(fmoves.items()))
     if need > .01:
         need = math.ceil(need)
-        name = frames.name_of(text, rects[home])
-        g = frames.grow(text, rects[home], need, side=side)
-        cut |= {tuple(model.arrow_at(g.text.split('\n')[i]) or ()) for i in g.cut}
-        text = g.text
+        name = frames.name_of(doc, rects[home])
+        g = frames.grow(doc, rects[home], need, side=side)
+        cut |= {tuple(model.arrow_at(p) or ()) for p in g.cut}
         grown.append((name, side, need))
         disp += need + sum(need for _ in g.moved)
-        lines, box, pop, fr = collapse.parse(text)           # a growth past the top or left edge moved the whole picture: the
-        boxes = {m: frames._rect(b) for m, b in box.items()}  # shifts are relative, so they hold in the moved picture as well
+        boxes = doc.box_rects()                              # a growth past the top or left edge moved the whole picture: the
+        fr = doc.frames()                                    # shifts are relative, so they hold in the moved picture as well
     old_boxes = dict(boxes)
-    out = list(lines)
     for m, (dx, dy) in moves.items():
-        b = box[m]
-        for a, z in [(b['a'], b['b'])] + ([pop[m]] if m in pop else []):
-            for i in range(a, z + 1):
-                out[i] = collapse.shift_line(out[i], dx, dy)
+        doc.move_box(m, dx, dy)
     for k, (dx, dy) in fmoves.items():
-        f = fr[k]
-        out[f['rl']] = frames._set_rect(out[f['rl']], (f['x'] + dx, f['y'] + dy, f['w'], f['h']))
-        out[f['tl']] = collapse.shift_line(out[f['tl']], dx, dy)
+        x, y, w, h = dom.frame_rect(fr[k])
+        dom.set_frame_rect(fr[k], (x + dx, y + dy, w, h))
     # arrows on moved boxes
-    arrow_idx = [i for i, ln in enumerate(lines) if ln.startswith('<path d="M') and 'marker-end' in ln]
-    labs = frames.labels_of(lines, arrow_idx)
-    relabel, drop = [], set()
-    for i in arrow_idx:
-        at = model.arrow_at(lines[i])
-        pts = model.arrow_points(lines[i])
+    relabel = []
+    for p in doc.arrows():
+        at = model.arrow_at(p)
+        pts = dom.points(p)
+        if not pts:
+            continue
         ends = [frames._end_box(pts[0], old_boxes), frames._end_box(pts[-1], old_boxes)]
         if at in cut or not (set(ends) & set(moves)):
             continue
         va, vb = moves.get(ends[0], (0.0, 0.0)), moves.get(ends[1], (0.0, 0.0))
+        lab = doc.label_of(p)
         if ends[0] in moves and ends[1] in moves and va == vb:
-            out[i] = frames._shift_path(lines[i], *va)
-            for j in labs.get(i, ()):
-                out[j] = collapse.shift_line(out[j], *va)
+            dom.shift(p, *va)
+            if lab is not None:
+                dom.shift(lab, *va)
             continue
         new = pts
         for end, v in ((0, va), (-1, vb)):
@@ -211,93 +202,78 @@ def push_box(text, n, side, d):
         if new is None:
             cut.add(at)
             continue
-        out[i] = _path_line(lines[i], new)
-        if i in labs:
-            lab = draw.label_at(lines, labs[i][0])
-            cx, cy = lab[0] + lab[2] / 2, lab[1] + lab[3] / 2
+        dom.set_points(p, new)
+        if lab is not None:
+            cx, cy = dom.label_centre(lab)
             on = any((o == 'h' and abs(c - cy) < 1 and lo <= cx <= hi) or (o == 'v' and abs(c - cx) < 1 and lo <= cy <= hi)
                      for o, c, lo, hi in route.segments(new))
             if not on:
-                relabel.append(labs[i][0])
-    res = '\n'.join(out)
+                relabel.append((p, lab))
     if relabel:                                              # a label left off its arrow: placed again on it, else taken off
-        sc, _ = model.read(res)
-        rl = res.split('\n')
-        for j in relabel:
-            k = next(i for i, r in labs.items() if r[0] == j)
-            at = model.arrow_at(rl[k])
-            lab = draw.label_at(rl, j)
-            rect = draw.label_box(rl, j)
-            with sc.hide('labels', rect) as others:
-                got = route.place_label_any(others, model.arrow_points(rl[k]), at.kind, lab[2], lab[3])
+        sc, _ = model.read(doc)
+        for p, lab in relabel:
+            at = model.arrow_at(p)
+            x, y, w, h = dom.label_rect(lab)
+            with sc.hide('labels', dom.label_box(lab)) as others:
+                got = route.place_label_any(others, dom.points(p), at.kind, w, h)
             if got:
-                draw.move_label(rl, j, got[0], got[1], got[2])
+                dom.move_label(lab, got[0], got[1], got[2])
             else:
-                drop |= set(range(j, j + 1 + lab[4]))
-        res = '\n'.join(ln for i, ln in enumerate(rl) if i not in drop)
-    nb = [frames._rect(b) for b in collapse.parse(res)[1].values()]
-    res = frames.set_canvas_height(res, max(r[1] + r[3] for r in nb) + frames.CANVAS_BOTTOM)
-    res = frames.set_canvas_width(res, max(r[0] + r[2] for r in nb) + frames.CANVAS_BOTTOM)
-    return Pushed(res, moves, grown, {tuple(c) for c in cut if c}, disp, fnames)
+                doc.labels_g.remove(lab)
+    nb = list(doc.box_rects().values())
+    frames.set_canvas_height(doc, max(r[1] + r[3] for r in nb) + frames.CANVAS_BOTTOM)
+    frames.set_canvas_width(doc, max(r[0] + r[2] for r in nb) + frames.CANVAS_BOTTOM)
+    return Pushed(doc, moves, grown, {tuple(c) for c in cut if c}, disp, fnames)
 
 
 def settle(before, pushed):
-    """Route again what a push cut (model.route_arrows, the rest stays drawn), then every arrow the push left invalid (model.settle).
-    Returns the text."""
+    """Route again what a push cut (model.route_arrows, the rest stays drawn), then every arrow the push left invalid (model.settle):
+    in pushed.doc; before is the document as it was before the push."""
     import model
-    text = pushed.text
-    lines = text.split('\n')
-    idx = [i for i, ln in enumerate(lines) if model.svgmeta_arrow(ln) in pushed.cut]
-    if idx:
-        t, pend = model.take_out(text, idx, keep=set(idx))
-        text = model.route_arrows(t, pend).text
-    text, _, _ = model.settle(before, text)
-    return text
+    doc = pushed.doc
+    els = [p for p in doc.arrows() if dom.key(p) in pushed.cut]
+    if els:
+        pend = model.take_out(doc, els, keep=els)
+        model.route_arrows(doc, pend)
+    model.settle(before, doc)
+    return doc
 
 
-def _arrow_line(text, key):
-    import model
-    return next((ln for ln in text.split('\n') if model.svgmeta_arrow(ln) == key), None)
-
-
-def _labelled(text, key, mode='has'):
+def _labelled(doc, key, mode='has'):
     """mode 'has': the arrow `key` carries a label that covers nothing (route.RELAX_GAP clear of everything). mode 'place': a place
     for its label exists (route.place_label_any, its own label left out of the picture)."""
     import model
-    lines = text.split('\n')
-    i = next((i for i, ln in enumerate(lines) if model.svgmeta_arrow(ln) == key), None)
-    if i is None:
+    p = _arrow_el(doc, key)
+    if p is None:
         return False
-    j = frames.labels_of(lines, [i]).get(i)
-    sc, _ = model.read(text)
-    own = model.arrow_points(lines[i])
-    if j is None:
+    lab = doc.label_of(p)
+    sc, _ = model.read(doc)
+    own = dom.points(p)
+    if lab is None:
         return mode == 'place' and route.place_label_any(sc, own, key[2]) is not None
-    rect = draw.label_box(lines, j[0])
+    rect = dom.label_box(lab)
     with sc.hide('labels', rect) as others:
         if mode == 'place':
             return route.place_label_any(others, own, key[2]) is not None
         return not route._hit(rect, others, own=own, pad=route.RELAX_GAP, hop_pad=route.RELAX_GAP, g=route.RELAX_GAP)
 
 
-def needing_room(text):
+def needing_room(doc):
     """(a, b, kind) of every arrow with no label, or whose label covers a box, a label, a pill, a jump arc or another path."""
-    import model, svgmeta
-    lines = text.split('\n')
-    idx = [i for i, ln in enumerate(lines) if svgmeta.is_arrow(ln)]
-    labs = frames.labels_of(lines, idx)
-    sc, _ = model.read(text)
+    import model
+    sc, _ = model.read(doc)
     out = []
-    for i in idx:
-        at = model.svgmeta_arrow(lines[i])
+    for p in doc.arrows():
+        at = dom.key(p)
         if not at or at[2] not in draw.EDGE:
             continue
-        if i not in labs:
+        lab = doc.label_of(p)
+        if lab is None:
             out.append(at)
             continue
-        rect = draw.label_box(lines, labs[i][0])
+        rect = dom.label_box(lab)
         with sc.hide('labels', rect) as others:
-            if route._hit(rect, others, own=model.arrow_points(lines[i]), pad=route.RELAX_GAP, hop_pad=route.RELAX_GAP, g=0):
+            if route._hit(rect, others, own=dom.points(p), pad=route.RELAX_GAP, hop_pad=route.RELAX_GAP, g=0):
                 out.append(at)
     return out
 
@@ -325,12 +301,11 @@ def _ceil5(v):
     return 5 * math.ceil(v / 5)
 
 
-def _end_pushes(text, key):
+def _end_pushes(doc, key):
     """Candidate pushes for an arrow with no room for its label: [[(box, side, d)]]."""
     import model
-    line = _arrow_line(text, key)
-    pts = route.straight([tuple(p) for p in model.arrow_points(line)])
-    sc, _ = model.read(text)
+    pts = route.straight([tuple(p) for p in dom.points(_arrow_el(doc, key))])
+    sc, _ = model.read(doc)
     out = []
     ends = []
     for end, n in ((-1, key[1]), (0, key[0])):
@@ -347,15 +322,15 @@ def _end_pushes(text, key):
     return out
 
 
-def _apply(text, pushes):
-    """push_box for each (box, side, d) in turn. Returns a Pushed for all of them, or None when a box is not in the picture."""
+def _apply(doc, pushes):
+    """push_box for each (box, side, d) in turn, on a copy of doc. Returns a Pushed for all of them (its doc: the copy), or None
+    when a box is not in the picture."""
     moved, grown, cut, disp, fmoved = {}, [], set(), 0.0, ()
+    t = doc.copy()
     for n, side, d in pushes:
-        _, box, _, fr = collapse.parse(text)
-        if (n[1] >= len(fr)) if isinstance(n, tuple) else n not in box:
+        if (n[1] >= len(t.frames())) if isinstance(n, tuple) else t.box(n) is None:
             return None
-        p = push_box(text, n, side, d)
-        text = p.text
+        p = push_box(t, n, side, d)
         for m, v in p.moved.items():
             o = moved.get(m, (0.0, 0.0))
             moved[m] = (o[0] + v[0], o[1] + v[1])
@@ -363,7 +338,7 @@ def _apply(text, pushes):
         cut |= p.cut
         disp += p.disp
         fmoved += p.frames_moved
-    return Pushed(text, moved, grown, cut, disp, fmoved)
+    return Pushed(t, moved, grown, cut, disp, fmoved)
 
 
 def _describe(why, key, p):
@@ -374,14 +349,13 @@ def _describe(why, key, p):
     return '%s #%d %s #%d: moved %s%s%s' % (why, key[0], key[2], key[1], mv, gr, fm)
 
 
-def lengths(text):
+def lengths(doc):
     """{(a, b, kind): path length} of every arrow."""
-    import model
     out = {}
-    for ln in text.split('\n'):
-        key = model.svgmeta_arrow(ln)
+    for p in doc.arrows():
+        key = dom.key(p)
         if key:
-            out[key] = _length(route.straight(model.arrow_points(ln)))
+            out[key] = _length(route.straight(dom.points(p)))
     return out
 
 
@@ -391,65 +365,64 @@ def growth(before, after, skip):
     return sum(max(0.0, a[k] - v) for k, v in lengths(before).items() if k in a and k != skip)
 
 
-def _best(text, key, pushed, judge):
-    """Of the pushes (Pushed, each applied to text), the one with the least score: its displacement plus growth() of the other
-    arrows, among those that judge() passes after settle(). Tried the least displacement first, and only while that alone is
-    less than the best score so far (branch and bound). judge(settled text, Pushed) -> the final text, or None. Returns (text, Pushed)
-    of the best, or (text, None)."""
+def _best(doc, key, pushed, judge):
+    """Of the pushes (Pushed, each made on its own copy of doc), the one with the least score: its displacement plus growth() of the
+    other arrows, among those that judge() passes after settle(). Tried the least displacement first, and only while that alone is
+    less than the best score so far (branch and bound). judge(settled document, Pushed) -> the final document, or None. Keeps the
+    best in doc (doc.take) and returns its Pushed, or None."""
     import model
-    bad0, n0 = len(model.invalid(text)), model.count_arrows(text)
+    bad0, n0 = len(model.invalid(doc)), model.count_arrows(doc)
     best = None
     for p in sorted(pushed, key=lambda p: p.disp)[:MAX_CANDS]:
         if best is not None and p.disp >= best[0]:
             break
         STATS['tried'] += 1
-        t = judge(settle(text, p), p)
+        t = judge(settle(doc, p), p)
         if t is None or len(model.invalid(t)) > bad0 or model.count_arrows(t) != n0:
             continue
-        score = p.disp + growth(text, t, key)
+        score = p.disp + growth(doc, t, key)
         if best is None or score < best[0]:
             best = (score, t, p)
     if best is None:
-        return text, None
+        return None
     STATS['kept'] += 1
-    return best[1], best[2]
+    doc.take(best[1])
+    return best[2]
 
 
-def make_room(text, only=None):
+def make_room(doc, only=None):
     """Give a place for its label to every arrow that has none, or whose label covers something (needing_room), by pushing its end
-    boxes apart (module docstring); with only (a set of (a, b)), to those arrows alone. Returns the text; LOG says what moved."""
+    boxes apart (module docstring); with only (a set of (a, b)), to those arrows alone. Changes doc; LOG says what moved."""
     t0 = time.time()
     tried = set()
     while True:
-        todo = [k for k in needing_room(text) if k not in tried and (only is None or k[:2] in only)]
+        todo = [k for k in needing_room(doc) if k not in tried and (only is None or k[:2] in only)]
         if not todo:
             break
         key = todo[0]
         tried.add(key)
-        line = _arrow_line(text, key)
-        if line is None or 'data-pinned="1"' in line or key[0] == key[1]:
+        el = _arrow_el(doc, key)
+        if el is None or el.get('data-pinned') == '1' or key[0] == key[1]:
             continue
-        pushed = [p for p in (_apply(text, c) for c in _end_pushes(text, key)) if p is not None and _labelled(p.text, key, 'place')]
-        text, p = _best(text, key, pushed, lambda t, _p, key=key: t if _labelled(t, key) else None)
+        pushed = [p for p in (_apply(doc, c) for c in _end_pushes(doc, key)) if p is not None and _labelled(p.doc, key, 'place')]
+        p = _best(doc, key, pushed, lambda t, _p, key=key: t if _labelled(t, key) else None)
         if p:
             LOG.append(_describe('room for the label of', key, p))
     STATS['secs'] += time.time() - t0
-    return text
 
 
 def _length(pts):
     return sum(abs(q[0] - p[0]) + abs(q[1] - p[1]) for p, q in zip(pts, pts[1:]))
 
 
-def detours(text):
+def detours(doc):
     """(key, length, Manhattan distance) of every arrow whose path is crazy (route.is_crazy) and is not pinned."""
-    import model, svgmeta
     out = []
-    for ln in text.split('\n'):
-        if not svgmeta.is_arrow(ln) or 'data-pinned="1"' in ln:
+    for p in doc.arrows():
+        if p.get('data-pinned') == '1':
             continue
-        key = model.svgmeta_arrow(ln)
-        pts = route.straight(model.arrow_points(ln))
+        key = dom.key(p)
+        pts = route.straight(dom.points(p))
         if key and route.is_crazy(pts):
             out.append((key, _length(pts), abs(pts[0][0] - pts[-1][0]) + abs(pts[0][1] - pts[-1][1])))
     return out
@@ -541,13 +514,12 @@ def detour_pushes(bl):
     return [c for k, c in enumerate(out) if c not in out[:k]]
 
 
-def _probe(text, key):
+def _probe(doc, key):
     """The path the arrow would take with no clearance round the other boxes (route.BOXM 0) and PROBE_FPROX round the frame
     borders, in the picture without it."""
     import model
-    lines = text.split('\n')
-    i = next(i for i, ln in enumerate(lines) if model.svgmeta_arrow(ln) == key)
-    t, _ = model.take_out(text, [i])
+    t = doc.copy()
+    model.take_out(t, [t.arrow(key)])
     sc = model.scene(t)
     keep = route.BOXM, route.FPROX
     route.BOXM, route.FPROX = 0, PROBE_FPROX
@@ -558,40 +530,38 @@ def _probe(text, key):
     return sc, pts
 
 
-def straighten(text, only=None):
+def straighten(doc, only=None):
     """Route short every crazy arrow (detours()), or with only (a set of (a, b)) those arrows alone, that pushing the boxes and
     frames next to its probe path opens (module docstring): the push sets (detour_pushes) are scored by push._best; one is kept
     when the arrow, routed again, is no longer crazy or at most DETOUR_GAIN of its old length, with a label and no arrow invalid
-    that was valid. Returns the text; LOG says what moved."""
+    that was valid. Changes doc; LOG says what moved."""
     import model
     t0 = time.time()
-    for key, L, M in detours(text):
+    for key, L, M in detours(doc):
         if only is not None and key[:2] not in only:
             continue
-        sc, probe = _probe(text, key)
+        sc, probe = _probe(doc, key)
         if not probe or not _better(probe, L) or len(route.straight(probe)) - 2 > DETOUR_BENDS:
             continue
-        fkeys = [('f', k) for k in range(len(sc.frames))]            # model.read keeps collapse.parse's order of the frames
+        fkeys = [('f', k) for k in range(len(sc.frames))]            # model.read keeps doc.frames()'s order
         cands = [c for c in detour_pushes(blockers(sc, probe, key[0], key[1], fkeys)) if c and max(d for _, _, d in c) <= PUSH_MAX]
-        pushed = [p for p in (_apply(text, c) for c in cands) if p is not None]
+        pushed = [p for p in (_apply(doc, c) for c in cands) if p is not None]
 
         def judge(t, _p, key=key, L=L):
-            line = _arrow_line(t, key)
-            if line is None:
+            el = _arrow_el(t, key)
+            if el is None:
                 return None
-            i = t.split('\n').index(line)
-            t2, pend = model.take_out(t, [i], keep={i})
-            r = model.route_arrows(t2, pend, keep_old=True).text
-            line = _arrow_line(r, key)
-            ok = line is not None and _better(model.arrow_points(line), L) and _labelled(r, key)
-            return r if ok else None
+            pend = model.take_out(t, [el], keep=[el])
+            model.route_arrows(t, pend, keep_old=True)
+            el = _arrow_el(t, key)
+            ok = el is not None and _better(dom.points(el), L) and _labelled(t, key)
+            return t if ok else None
 
-        text, p = _best(text, key, pushed, judge)
+        p = _best(doc, key, pushed, judge)
         if p:
-            new = _length(route.straight(model.arrow_points(_arrow_line(text, key))))
+            new = _length(route.straight(dom.points(_arrow_el(doc, key))))
             LOG.append(_describe('straightened (%d -> %dpx)' % (L, new), key, p))
     STATS['secs'] += time.time() - t0
-    return text
 
 
 def report():
@@ -630,3 +600,7 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['selftest']:
         sys.exit(0 if selftest() else 1)
     sys.exit(__doc__)
+
+
+def _arrow_el(doc, key):
+    return doc.arrow(key) if key else None

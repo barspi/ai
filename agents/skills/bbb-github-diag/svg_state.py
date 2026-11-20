@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Patch the state of boxes in a lineage SVG in place, from live GitHub data. No layout work, no rebuild.
+"""Patch the state of boxes in a lineage diagram in place, from live GitHub data. No layout work, no rebuild.
 
-Used by `refresh_meta.py --apply`. A box is patched when its pill disagrees with the live state, or its
-assignee label, merge line or date line is out of date. Everything is a local text edit on the box group:
+Used by refresh_meta.apply_live. A box is patched when its pill disagrees with the live state, or its assignee label, merge line or
+date line is out of date. Everything is an edit of the box's elements (dom.py: attributes set, elements added or removed):
 
   - state change (open, closed, merged, waiting, draft): box fill, stroke, dash, pill (word, width, colour),
     the kind and assignee colours, the divider line, and the `opened ... . still open | closed D | merged D` line;
@@ -17,11 +17,13 @@ arrow), a kind change (ISSUE to UMBRELLA), stale note text such as `Fix in PR #N
 A changed title is applied (retitle): rewrapped as draw.py wraps it; when it needs more lines the box grows only where
 room_below() allows, else it is reported. Every link's tooltip gets the box's current title (retitle_links).
 
-`apply(svg_text, live, repo)` returns (new_svg_text, log lines, report lines). Pure functions: no network.
+`apply(doc, live, repo)` changes the document and returns (log lines, report lines). No network.
 """
-import re
-
-import box_header, svgmeta
+import copy, json, os, re, sys, tempfile
+import xml.etree.ElementTree as ET
+sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import box_header, dom, svgmeta
 
 # state ->(fill, stroke, pill colour, pill width, dashed); the same table as the skill's palette
 STY = {
@@ -31,150 +33,145 @@ STY = {
     'waiting': ('#ffeb85', '#8f6400', '#9a6700', 69.8, False),
     'draft':   ('#fff6c9', '#8f6400', '#9a6700', 55.0, True),
 }
-DASH = ' stroke-dasharray="6 4"'
-DOT = r'(?:&#183;|·)'
+DOT = '(?:·)'                         # the dot of a date line (the text as the page shows it)
+fmt = dom.fmt
 
 
-def fmt(v):
-    return ('%.1f' % v).rstrip('0').rstrip('.')
+def kids(b, tag=None, cls=None):
+    """The direct children of a box group, by tag and class."""
+    return [e for e in b if (tag is None or dom.tag(e) == tag) and (cls is None or e.get('class') == cls)]
 
 
-def blocks(svg, pop=False):
-    """num -> (start, end) character offsets of each box group `<g id="nNNN">...</g>` (nested groups counted).
-    pop=True: the pop-up groups `<g id="popNNN" class="pop">` of collapsed boxes instead."""
-    out = {}
-    for m in re.finditer(r'<g id="pop(\d+)" class="pop">' if pop else r'<g id="n(\d+)"(?: data-[\w-]+="[^"]*")*>', svg):
-        depth, pos = 0, m.start()
-        for t in re.finditer(r'<g[ >]|</g>', svg[pos:]):
-            depth += 1 if t.group(0).startswith('<g') else -1
-            if depth == 0:
-                out[int(m.group(1))] = (pos, pos + t.end())
-                break
-    return out
+def rect_of(b):
+    """The box's own rectangle (its first rect)."""
+    return dom.box_rect(b)
 
 
-def rect_of(blk):
-    m = re.search(r'<rect x="([\d.]+)" y="([\d.]+)" width="(260|252)(?:\.0)?" height="([\d.]+)" rx="(?:10|7)"', blk)
-    return float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
+def frames_of(doc):
+    return [dom.frame_rect(f) for f in doc.frames()]
 
 
-def frames_of(svg):
-    return [tuple(float(v) for v in m.groups()) for m in re.finditer(
-        r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" rx="18"[^>]*stroke-dasharray="2 6"', svg)]
-
-
-_PAIR = re.compile(r'(-?[\d.]+),(-?[\d.]+)')
-
-
-def bottom_ends(svg, x, y, w, h):
-    """Arrows that end on the bottom edge of the box (x, y, w, h): [(start, end) of the d value, index of that point, index of its
-    neighbour]. An orthogonal arrow that ends on a bottom edge comes in vertically, so growing the box shortens that last stretch."""
+def bottom_ends(doc, x, y, w, h):
+    """Arrows that end on the bottom edge of the box (x, y, w, h): [(path, index of that point, index of its neighbour)] over the
+    pairs of its d attribute. An orthogonal arrow that ends on a bottom edge comes in vertically, so growing the box shortens that
+    last stretch."""
     out = []
-    for m in re.finditer(r'<path d="(M[^"]*)"[^>]*marker-end', svg):
-        ps = list(_PAIR.finditer(m.group(1)))
+    for p in doc.arrows():
+        ps = dom.PAIR.findall(p.get('d', ''))
         for k, nb in ((0, 1), (len(ps) - 1, len(ps) - 2)):
-            if len(ps) > 1 and abs(float(ps[k].group(2)) - (y + h)) < 1.5 and x - 1 <= float(ps[k].group(1)) <= x + w + 1:
-                out.append((m.start(1), m.end(1), k, nb))
+            if len(ps) > 1 and abs(float(ps[k][1]) - (y + h)) < 1.5 and x - 1 <= float(ps[k][0]) <= x + w + 1:
+                out.append((p, k, nb))
     return out
 
 
-def follow_bottom(svg, rect, dy):
+def follow_bottom(doc, rect, dy):
     """Move the ends of the arrows that touch the bottom edge of `rect` down by dy, so they still touch the box after it grew."""
     x, y, w, h = rect
-    for s0, s1, k, _ in sorted(bottom_ends(svg, x, y, w, h), reverse=True):     # from the end of the text: offsets stay valid
-        d = svg[s0:s1]
-        p = list(_PAIR.finditer(d))[k]
-        d = d[:p.start(2)] + fmt(float(p.group(2)) + dy) + d[p.end(2):]
-        svg = svg[:s0] + d + svg[s1:]
-    return svg
+    for p, k, _ in bottom_ends(doc, x, y, w, h):
+        ms = list(dom.PAIR.finditer(p.get('d')))
+        m = ms[k]
+        d = p.get('d')
+        p.set('d', d[:m.start(2)] + fmt(float(m.group(2)) + dy) + d[m.end(2):])     # one number of the path data
 
 
-def room_below(svg, bl, num, dy):
+def room_below(doc, num, dy, b=None):
     """True when the box can grow by dy: no other box in the way, still inside its frame, and every arrow that comes in from below
     keeps a straight stretch of at least 20px after its end moves down (follow_bottom)."""
-    x, y, w, h = rect_of(svg[bl[num][0]:bl[num][1]])
-    for s0, s1, k, nb in bottom_ends(svg, x, y, w, h):
-        ps = list(_PAIR.finditer(svg[s0:s1]))
-        if abs(float(ps[nb].group(2)) - (y + h)) < dy + 20:
+    b = b if b is not None else doc.box(num)
+    x, y, w, h = rect_of(b)
+    for p, k, nb in bottom_ends(doc, x, y, w, h):
+        ps = dom.PAIR.findall(p.get('d'))
+        if abs(float(ps[nb][1]) - (y + h)) < dy + 20:
             return False
-    for n, (a, b) in bl.items():
+    for n, (ox, oy, ow, oh) in doc.box_rects().items():
         if n == num:
             continue
-        ox, oy, ow, oh = rect_of(svg[a:b])
         if ox < x + w and ox + ow > x and oy < y + h + dy + 6 and oy + oh > y + h:
             return False
-    for fx, fy, fw, fh in frames_of(svg):
+    for fx, fy, fw, fh in frames_of(doc):
         if fx <= x and x + w <= fx + fw and fy <= y and y + h <= fy + fh:      # the frame that holds the box
             return y + h + dy + 12 <= fy + fh
     return True
 
 
 def link(repo, n, pr, title):
-    u = 'https://github.com/%s/%s/%d' % (repo, 'pull' if pr else 'issues', n)
-    t = title.replace('&', '&amp;').replace('<', '&lt;')
-    return '<a href="%s" xlink:href="%s" target="_blank"><title>%s</title><tspan style="text-decoration:underline">#%d</tspan></a>' % (u, u, t, n)
+    import draw
+    return draw.link_el(repo, n, pr, title)
 
 
 TTL_SIZE, TTL_STEP = 12.5, 15        # the title lines of a box (draw.py): 12.5px, 15px apart
 
 
-def _rich(text, repo, live):
-    """One title or note line as draw.py writes it: escaped, every #N a link (with its title as tooltip when it is a box), **bold**,
-    ~~struck~~."""
+def _linker(repo, live, text):
+    """A link maker for draw.rich_into: the tooltip is the box's title when it is a box; `PR #N` or a known PR links a pull request."""
+    def mk(num, pr):
+        info = live.get(int(num)) or {}
+        return link(repo, int(num), bool(pr) or info.get('kind') == 'PR', info.get('title', ''))
+    return mk
+
+
+def _line(cls, x, y, text, repo, live):
     import draw
-
-    def esc(t):
-        return t.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-    if '**' in text or '~~' in text:
-        return ''.join(('<tspan style="%s">%s</tspan>' % (draw.MARK_STYLE[mk], _rich(p, repo, live))) if mk else _rich(p, repo, live)
-                       for p, mk in draw.marked(text))
-    out, pos = '', 0
-    for m in re.finditer(r'#(\d+)', text):
-        n = int(m.group(1))
-        info = live.get(n) or {}
-        pr = info.get('kind') == 'PR' or text[:m.start()].endswith('PR ')
-        out += esc(text[pos:m.start()]) + link(repo, n, pr, info.get('title', ''))
-        pos = m.end()
-    return out + esc(text[pos:])
+    return draw.text_line(cls, x, y, text, _linker(repo, live, text))
 
 
-def retitle(blk, title, repo, live):
-    """The box markup with its title lines rewritten for a new title, the lines below them moved by the change in height and the box
-    grown or shrunk by it. Returns (new markup, dy, log text), or (blk, 0, None) when the drawn title already reads so."""
-    import draw, html
-    tl = list(re.finditer(r'<text class="ttl" x="([\d.]+)" y="([\d.]+)">(.*?)</text>', blk, re.S))
+def _same(a, b):
+    return [ET.tostring(e) for e in a] == [ET.tostring(e) for e in b]
+
+
+def _after(b, el):
+    """The children of box b after the child el."""
+    ks = list(b)
+    return ks[ks.index(el) + 1:]
+
+
+def retitle(b, title, repo, live):
+    """Rewrite the title lines of box b for a new title: the lines below them move by the change in height and the box grows by it
+    (never shrinks). Returns (dy, log text), or (0, None) when the drawn title already reads so. Changes the box."""
+    import draw
+    tl = kids(b, 'text', 'ttl')
     if not tl:
-        return blk, 0, None
-    drawn = ' '.join(html.unescape(re.sub(r'<title>.*?</title>|<[^>]+>', '', m.group(3))) for m in tl)
+        return 0, None
+    drawn = ' '.join(dom.visible(t) for t in tl)
     norm = lambda t: re.sub(r'\s+', ' ', t.replace('**', '')).strip()
     if norm(drawn) == norm(title):
-        return blk, 0, None
+        return 0, None
     rows = draw.wrap_px(title, 'regular', TTL_SIZE)
-    x, y0 = tl[0].group(1), float(tl[0].group(2))
-    new = '\n'.join('<text class="ttl" x="%s" y="%s">%s</text>' % (x, fmt(y0 + TTL_STEP * k), _rich(r, repo, live)) for k, r in enumerate(rows))
+    x, y0 = tl[0].get('x'), dom.num(tl[0], 'y')
     dy = (len(rows) - len(tl)) * TTL_STEP
     kept = ''
     if dy < 0:          # never shrink: arrows touch the bottom edge and the sides below; a short gap under the title is harmless
         dy, kept = 0, ', box kept its height'
-    tail = blk[tl[-1].end():]
     if dy:
-        tail = re.sub(r'\b(y|y1|y2)="(-?[\d.]+)"', lambda m: '%s="%s"' % (m.group(1), fmt(float(m.group(2)) + dy)), tail)
-    out = blk[:tl[0].start()] + new + tail
+        for e in _after(b, tl[-1]):
+            if not (dom.tag(e) == 'g' and (e.get('transform') or '').startswith('rotate(')):   # the `new` corner stays at the top
+                dom.shift(e, 0, dy)
+    at = list(b).index(tl[0])
+    for t in tl:
+        b.remove(t)
+    for k, r in enumerate(rows):
+        b.insert(at + k, _line('ttl', x, y0 + TTL_STEP * k, r, repo, live))
     if dy:
-        out = grow(out, dy)
-    return out, dy, 'title "%s" -> "%s"%s' % (norm(drawn)[:50], norm(title)[:50], (', box %+dpx' % dy) if dy else kept)
+        grow(b, dy)
+    return dy, 'title "%s" -> "%s"%s' % (norm(drawn)[:50], norm(title)[:50], (', box %+dpx' % dy) if dy else kept)
 
 
-def retitle_links(svg, live, repo):
-    """The tooltip (<title>) of every link to a box, anywhere in the picture, says that box's title as GitHub has it now."""
-    def fix(m):
-        info = live.get(int(m.group(3))) or {}
-        t = info.get('title')
-        if not t:
-            return m.group(0)
-        return m.group(1) + t.replace('&', '&amp;').replace('<', '&lt;') + m.group(5)
-    pat = r'(<a href="https://github\.com/%s/(issues|pull)/(\d+)" xlink:href="[^"]*" target="_blank"><title>)(.*?)(</title>)' % re.escape(repo)
-    return re.sub(pat, fix, svg, flags=re.S)
+def retitle_links(doc, live, repo):
+    """The tooltip (<title>) of every link to a box, anywhere in the picture, says that box's title as GitHub has it now. Returns
+    whether one changed."""
+    pre = 'https://github.com/%s/' % repo
+    changed = False
+    for a in doc.root.iter(dom.T('a')):
+        href = a.get('href') or ''
+        parts = href[len(pre):].split('/') if href.startswith(pre) else []
+        if len(parts) != 2 or parts[0] not in ('issues', 'pull') or not parts[1].isdigit():
+            continue
+        t = (live.get(int(parts[1])) or {}).get('title')
+        tip = a.find(dom.T('title'))
+        if t and tip is not None and tip.text != t:
+            tip.text = t
+            changed = True
+    return changed
 
 
 def authors_text(authors):
@@ -185,25 +182,18 @@ def pill_word(state, kind):
     return 'waiting' if state == 'open' and kind == 'PR' else state
 
 
-NOTE_LINE = re.compile(r'<text class="note" x="([\d.]+)" y="([\d.]+)">(.*?)</text>', re.S)
 NOTE_STEP = 14                       # note lines (draw.py): 11px italic, 14px apart
 
 
-def _plain(markup):
-    import html
-    return html.unescape(re.sub(r'<title>.*?</title>|<[^>]+>', '', markup, flags=re.S))
-
-
-def blocks_stated(svg):
+def blocks_stated(doc):
     """{(a, b)}: the blocks the picture states, "a blocked by b": a drawn `blocked by` arrow, or one in the metadata's nopath list (a
     true block the picture could not draw)."""
-    import svgmeta
     out = set()
-    for ln in svg.split('\n'):
-        at = svgmeta.is_arrow(ln) and svgmeta.arrow_of(ln)
+    for p in doc.arrows():
+        at = dom.key(p)
         if at and at[2] == 'blocked by':
             out.add(at[:2])
-    for e in (svgmeta.read(svg) or {}).get('nopath', []):
+    for e in (svgmeta.read(doc) or {}).get('nopath', []):
         if isinstance(e, dict) and e.get('kind') == 'blocked by':
             out.add((e.get('from'), e.get('to')))
     return out
@@ -225,279 +215,324 @@ def blocker_holds(n, b, records, stated):
     return True
 
 
-def reblock(blk, box_open, blocker_open, repo, live):
-    """The box markup with every "Blocked by" note rewritten by rules.blocked_notes: one line per blocker, bold while that block
-    holds, struck through once the box or that blocker is closed. A note is the run of note lines from one that starts a sentence to
-    the one that ends it ('.'); a "Blocked by" or "Was blocked by" line always starts one. The lines below a rewritten note move by
-    the change in height. Returns (markup, dy: the change in height, the notes changed as plain text)."""
-    import draw, html, rules
-    lines = list(NOTE_LINE.finditer(blk))
+def reblock(b, box_open, blocker_open, repo, live):
+    """Rewrite every "Blocked by" note of box b by rules.blocked_notes: one line per blocker, bold while that block holds, struck
+    through once the box or that blocker is closed. A note is the run of note lines from one that starts a sentence to the one that
+    ends it ('.'); a "Blocked by" or "Was blocked by" line always starts one. What lies below a rewritten note moves by the change in
+    height (what lies above the notes, the pill and the cross, never moves). Works on a copy of the box: returns (the new box element
+    or None when nothing changed, dy: the change in height, the notes changed as plain text)."""
+    import draw, rules
+    nb = copy.deepcopy(b)
+    lines = kids(nb, 'text', 'note')
     if not lines:
-        return blk, 0, []
+        return None, 0, []
     starts = re.compile(r'(?:was\s+)?blocked\s+by\b', re.I)
     paras, cur = [], []
-    for m in lines:
-        t = _plain(m.group(3)).strip()
-        if cur and starts.match(t):
+    for t in lines:
+        s = dom.visible(t).strip()
+        if cur and starts.match(s):
             paras.append(cur)
             cur = []
-        cur.append(m)
-        if t.endswith('.'):
+        cur.append(t)
+        if s.endswith('.'):
             paras.append(cur)
             cur = []
     if cur:
         paras.append(cur)
-    links = r'<a href="https://github\.com/[^"]+/(issues|pull)/(\d+)"[^>]*>(?:<title>(.*?)</title>)?'
-
-    def below(s, ymin, d):                                       # move by d what lies at or below ymin (not a pill or cross on top)
-        if not d:
-            return s
-        return re.sub(r'\b(y|y1|y2)="(-?[\d.]+)"',
-                      lambda m: '%s="%s"' % (m.group(1), fmt(float(m.group(2)) + d)) if float(m.group(2)) >= ymin else m.group(0), s)
-
-    top = float(lines[0].group(2))                               # the notes start here: what lies above (pill, cross) never moves
-    out, pos, dy, changed = '', 0, 0, []
-    for para in paras:
-        text = ' '.join(_plain(m.group(3)).strip() for m in para)
+    top = dom.num(lines[0], 'y')                                 # the notes start here: what lies above (pill, cross) never moves
+    changed, owner, step = [], {}, {}                             # new row -> its paragraph; paragraph -> its change in height
+    for k, para in enumerate(paras):
+        text = ' '.join(dom.visible(t).strip() for t in para)
         if not starts.match(text):
             continue
         known = dict(live)                                       # kinds and tooltips of items that are not boxes: from the links drawn
-        for kind, n, tip in re.findall(links, ''.join(m.group(3) for m in para)):
-            known.setdefault(int(n), {'kind': 'PR' if kind == 'pull' else 'ISSUE', 'title': html.unescape(tip or '')})
+        for t in para:
+            for a in t.iter(dom.T('a')):
+                parts = (a.get('href') or '').split('/')
+                if len(parts) >= 7 and parts[6].isdigit():
+                    tip = a.find(dom.T('title'))
+                    known.setdefault(int(parts[6]), {'kind': 'PR' if parts[5] == 'pull' else 'ISSUE',
+                                                     'title': (tip.text or '') if tip is not None else ''})
         notes = rules.blocked_notes(text, box_open, blocker_open)
         rows = [r for nt in notes for r in draw.wrap_px(nt, 'italic', 11)]
-        x, y0 = para[0].group(1), float(para[0].group(2))
-        new = '\n'.join('<text class="note" x="%s" y="%s">%s</text>' % (x, fmt(y0 + dy + NOTE_STEP * k), _rich(r, repo, known))
-                        for k, r in enumerate(rows))
-        if new != below(blk[para[0].start():para[-1].end()], y0, dy):
+        x, y0 = para[0].get('x'), dom.num(para[0], 'y')
+        new = [_line('note', x, y0 + NOTE_STEP * j, r, repo, live) for j, r in enumerate(rows)]
+        if not _same(new, para):
             changed.append(' | '.join(n.replace('**', '*').replace('~~', '~') for n in notes))
-        out += below(blk[pos:para[0].start()], top, dy) + new
-        pos = para[-1].end()
-        dy += (len(rows) - len(para)) * NOTE_STEP
-    out += below(blk[pos:], top, dy)
-    return (out, dy, changed) if changed else (blk, 0, [])
+        at = list(nb).index(para[0])
+        for t in para:
+            nb.remove(t)
+        for j, e in enumerate(new):
+            nb.insert(at + j, e)
+            owner[id(e)] = k
+        step[k] = (len(rows) - len(para)) * NOTE_STEP
+    if not changed:
+        return None, 0, []
+    cum, done = 0, set()                                         # each element moves by the change of the notes above it
+    for e in list(nb):
+        k = owner.get(id(e))
+        if k is None:
+            if cum:
+                dom.shift_below(e, top, cum)
+            continue
+        if cum:
+            dom.shift(e, 0, cum)
+        if k not in done and e is [c for c in nb if owner.get(id(c)) == k][-1]:
+            cum += step[k]
+            done.add(k)
+    return nb, cum, changed
 
 
-def border(blk, color):
+def border(b, color):
     """The box's border (and an umbrella's inner frame) in this colour."""
-    blk = re.sub(r'(<rect x="[\d.]+" y="[\d.]+" width="260" height="[\d.]+" rx="10" fill="#[0-9a-f]{6}" stroke=")#[0-9a-f]{6}',
-                 lambda m: m.group(1) + color, blk, count=1)
-    return re.sub(r'(<rect x="[\d.]+" y="[\d.]+" width="252" height="[\d.]+" rx="7" fill="none" stroke=")#[0-9a-f]{6}',
-                  lambda m: m.group(1) + color, blk, count=1)
+    for r in kids(b, 'rect'):
+        if (r.get('width') in ('260', '260.0') and r.get('rx') == '10' and r.get('stroke')) or \
+                (r.get('width') in ('252', '252.0') and r.get('rx') == '7' and r.get('fill') == 'none'):
+            r.set('stroke', color)
 
 
-def grow(blk, dy):
-    return re.sub(r'(<rect x="[\d.]+" y="[\d.]+" width="(?:260|252)(?:\.0)?" height=")([\d.]+)(" rx="(?:10|7)")',
-                  lambda m: m.group(1) + fmt(float(m.group(2)) + dy) + m.group(3), blk, count=2)
+def grow(b, dy):
+    """The box's rect (and an umbrella's inner frame, or the stripes over a closed pull request) dy taller."""
+    n = 0
+    for r in kids(b, 'rect'):
+        if r.get('width') in ('260', '260.0', '252', '252.0') and r.get('rx') in ('10', '7'):
+            r.set('height', fmt(dom.num(r, 'height') + dy))
+            n += 1
+            if n == 2:
+                break
 
 
 # ---------------------------------------------------------------- a block that is over: the `blocked by` arrow goes grey
-STATE_WORD = re.compile(r'>(open|closed|merged|waiting|draft)<')       # the state pill of a box (the last match, as _apply reads it)
+STATES = ('open', 'closed', 'merged', 'waiting', 'draft')
 OVER = ('closed', 'merged')
-RES_ATTR = ' data-resolved="1"'
-LEG_ATTR = ' data-legend="resolved"'
 LEG_STEP = 28                        # one arrow row of the legend (draw.legend)
-COLOR = re.compile(r'stroke="#[0-9a-f]{6}"')
-LABEL_FILL = re.compile(r'style="fill:#[0-9a-f]{6}(?:;text-decoration:line-through)?"')
 
 
-def box_done(blk):
+def pill_of(b):
+    """The state word of a box's pill as drawn, or None."""
+    words = [t.text for t in kids(b, 'text', 'pill') if t.text in STATES]
+    return words[-1] if words else None
+
+
+def box_done(b):
     """Is the box closed or merged: its pill as drawn (apply() keeps it current), else the state in its data-github record."""
-    have = STATE_WORD.findall(blk)
+    have = pill_of(b)
     if have:
-        return have[-1] in OVER
-    m = re.search(r'data-github="([^"]*)"', blk)
-    st = re.search(r'&quot;state&quot;:&quot;(\w+)&quot;', m.group(1)) if m else None
-    return bool(st) and st.group(1).lower() in OVER
+        return have in OVER
+    gh = json.loads(b.get('data-github') or '{}')
+    return (gh.get('state') or '').lower() in OVER
 
 
-def _restyle(line, over, attr, after):
-    """The line with its first stroke colour (attr 'stroke') or its label fill (attr 'fill') in the resolved or the normal style;
-    data-resolved set right after the first match of `after`, or removed."""
-    import draw
-    grey, red = draw.RESOLVED[0], draw.EDGE['blocked by'][0]
-    line = line.replace(RES_ATTR, '')
-    if attr == 'stroke':
-        line = COLOR.sub('stroke="%s"' % (grey if over else red), line, count=1)
-    else:
-        line = LABEL_FILL.sub('style="fill:%s"' % (grey + ';text-decoration:line-through' if over else red), line, count=1)
+def _set_resolved(el, over):
     if over:
-        line = re.sub(after, lambda m: m.group(0) + RES_ATTR, line, count=1)
-    return line
+        el.set('data-resolved', '1')
+    elif 'data-resolved' in el.attrib:
+        del el.attrib['data-resolved']
 
 
-def grey_resolved(svg):
+def grey_resolved(doc):
     """Every `blocked by` arrow (A blocked by B: from A to B) whose blocker B is closed or merged is drawn greyed out: path and
     arrowhead grey (draw.RESOLVED), its label's border and text grey and the text struck through; data-resolved="1" on the path and
-    on the label's lines. Every other `blocked by` arrow gets the normal style back (B reopened). Routing, checks, the find box and the
-    hover treat it as any `blocked by` arrow (draw.base_marker, model.MARKER_KIND). While one arrow is grey the picture has the grey
-    arrowhead and one legend row for it; with none, the row goes. Idempotent. Run by model.finish (every script that routes) and by
-    refresh_meta.py --apply (states change there). Returns (svg, [(a, b)] of the grey arrows)."""
-    import draw, model, route
+    on the label's parts. Every other `blocked by` arrow gets the normal style back (B reopened). Routing, checks, the find box and
+    the hover treat it as any `blocked by` arrow (draw.base_marker, model.MARKER_KIND). While one arrow is grey the picture has the
+    grey arrowhead and one legend row for it; with none, the row goes. Idempotent. Run by model.finish (every script that routes) and
+    by refresh_meta.apply_live (states change there). Returns [(a, b)] of the grey arrows."""
+    import draw
     grey, gmk = draw.RESOLVED
-    rmk = draw.EDGE['blocked by'][2]
-    done = {n: box_done(svg[a:b]) for n, (a, b) in blocks(svg).items()}
-    lines = svg.split('\n')
-    shafts, out = [], []
-    for i, ln in enumerate(lines):
-        at = svgmeta.is_arrow(ln) and svgmeta.arrow_of(ln)
+    red, rmk = draw.EDGE['blocked by'][0], draw.EDGE['blocked by'][2]
+    done = {n: box_done(b) for n, b in doc.boxes().items()}
+    out = []
+    for p in doc.arrows():
+        at = dom.key(p)
         if not at or at[2] != 'blocked by':
             continue
         over = bool(done.get(at[1]))
-        ln = _restyle(ln, over, 'stroke', r'data-kind="blocked by"')
-        lines[i] = ln.replace('url(#%s)' % (rmk if over else gmk), 'url(#%s)' % (gmk if over else rmk))
-        shafts.append((route.segments(model.arrow_points(ln)), over))
+        p.set('stroke', grey if over else red)
+        p.set('marker-end', 'url(#%s)' % (gmk if over else rmk))
+        _set_resolved(p, over)
         if over:
             out.append(at[:2])
-    for i in range(len(lines)):                     # a label belongs to the arrow whose straight stretch runs through its centre (on the shaft)
-        lab = draw.label_at(lines, i)
-        if not lab or lab[5] != 'blocked by':
+        lab = doc.label_of(p)
+        if lab is None:
             continue
-        cx, cy = lab[0] + lab[2] / 2, lab[1] + lab[3] / 2
-        over = next((o for segs, o in shafts if any((d == 'h' and abs(c - cy) < 1 and lo - 1 <= cx <= hi + 1) or
-                                                    (d == 'v' and abs(c - cx) < 1 and lo - 1 <= cy <= hi + 1) for d, c, lo, hi in segs)), None)
-        if over is None:
-            continue
-        lines[i] = _restyle(lines[i], over, 'stroke', r'stroke-width="[\d.]+"')
-        for k in range(i + 1, i + 1 + lab[4]):
-            lines[k] = _restyle(lines[k], over, 'fill', LABEL_FILL.pattern)
-    if out and not any('<marker id="%s"' % gmk in ln for ln in lines):
-        at = next((k + 1 for k, ln in enumerate(lines) if '<marker id="%s"' % rmk in ln), None) or \
-            next((k + 1 for k, ln in enumerate(lines) if ln.strip() == '<defs>'), None)
-        if at is not None:
-            lines.insert(at, draw.marker_def(gmk, grey))
-    return _legend_row('\n'.join(lines), bool(out)), out
+        r, texts = dom.label_parts(lab)
+        if r is not None:
+            r.set('stroke', grey if over else red)
+            _set_resolved(r, over)
+        for t in texts:
+            t.set('style', 'fill:%s' % (grey + ';text-decoration:line-through' if over else red))
+            _set_resolved(t, over)
+    if out and not any(m.get('id') == gmk for m in doc.root.iter(dom.T('marker'))):
+        defs = doc.root.find(dom.T('defs'))
+        if defs is not None:
+            red_m = next((i for i, m in enumerate(defs) if m.get('id') == rmk), None)
+            defs.insert(red_m + 1 if red_m is not None else 0, draw.marker_def(gmk, grey))
+    _legend_row(doc, bool(out))
+    return out
 
 
-def _legend_row(svg, want):
+def _legend_row(doc, want):
     """Add (want) or take out the legend row of a block that is over, right under the `blocked by` row; the rows below it and the
     legend's bottom move by one row. Only in a legend that has the `blocked by` row."""
-    import collapse, draw
-    lines = svg.split('\n')
-    try:
-        a, b = lines.index('<!--legend-->'), lines.index('<!--/legend-->')
-    except ValueError:
-        return svg
-    have = [k for k in range(a, b) if LEG_ATTR in lines[k]]
-    row = next((k for k in range(a, b) if lines[k].startswith('<text class="lgb"') and lines[k].endswith('>blocked by</text>')), None)
+    import draw
+    g = doc.legend_g
+    if g is None:
+        return
+    ks = list(g)
+    have = [e for e in ks if e.get('data-legend') == 'resolved']
+    row = next((i for i, e in enumerate(ks) if dom.tag(e) == 'text' and e.get('class') == 'lgb' and e.text == 'blocked by'), None)
     if row is None or bool(have) == want:
-        return svg
+        return
     if want:
         grey, gmk = draw.RESOLVED
-        new = [COLOR.sub('stroke="%s"' % grey, lines[row - 1], count=1).replace('url(#%s)' % draw.EDGE['blocked by'][2], 'url(#%s)' % gmk),
-               lines[row].replace('style="font-size:12.5px"', 'style="font-size:12.5px;fill:%s;text-decoration:line-through"' % grey),
-               re.sub(r'>[^<]*</text>$', '>B is closed or merged: the block is over</text>', lines[row + 1])]
-        new = [collapse.shift_line(re.sub(r'(/?>)', LEG_ATTR + r'\1', ln, count=1), 0, LEG_STEP) for ln in new]
-        lines[row + 2:row + 2] = new
-        below, dy = range(row + 2 + len(new), b + len(new)), LEG_STEP
+        new = [copy.deepcopy(ks[row - 1]), copy.deepcopy(ks[row]), copy.deepcopy(ks[row + 1])]
+        new[0].set('stroke', grey)
+        new[0].set('marker-end', 'url(#%s)' % gmk)
+        new[1].set('style', 'font-size:12.5px;fill:%s;text-decoration:line-through' % grey)
+        new[2].text = 'B is closed or merged: the block is over'
+        for e in new:
+            e.set('data-legend', 'resolved')
+            dom.shift(e, 0, LEG_STEP)
+        below, dy = ks[row + 2:], LEG_STEP
+        for j, e in enumerate(new):
+            g.insert(row + 2 + j, e)
     else:
-        lines = [ln for k, ln in enumerate(lines) if k not in have]
-        below, dy = range(have[0], b - len(have)), -LEG_STEP
-    for k in below:
-        lines[k] = collapse.shift_line(lines[k], 0, dy)
-    for k in range(a, len(lines)):                  # the legend's frame: its height grows or shrinks by one row
-        m = re.match(r'(<rect [^>]*height=")([\d.]+)(" rx="14" fill="#fbfaf6")', lines[k])
-        if m:
-            lines[k] = lines[k].replace(m.group(0), m.group(1) + fmt(float(m.group(2)) + dy) + m.group(3), 1)
-            break
-    return '\n'.join(lines)
+        for e in have:
+            g.remove(e)
+        below, dy = [e for e in ks[ks.index(have[0]):] if e not in have], -LEG_STEP
+    for e in below:
+        if not (dom.tag(e) == 'rect' and e.get('rx') == '14'):
+            dom.shift(e, 0, dy)
+    box = next((e for e in g if dom.tag(e) == 'rect' and e.get('rx') == '14'), None)
+    if box is not None:                               # the legend's frame: its height grows or shrinks by one row
+        box.set('height', fmt(dom.num(box, 'height') + dy))
 
 
-def apply(svg, live, repo, boxes_live=None):
+def apply(doc, live, repo, boxes_live=None):
     """Two passes. The boxes as drawn (a collapsed box gets only what its compact form shows: colour, pill, assignee), then the
-    pop-ups of the collapsed boxes, which are full copies that float over the picture: they get every edit and need no room."""
+    pop-ups of the collapsed boxes, which are full copies that float over the picture: they get every edit and need no room.
+    Returns (log, report)."""
     log, report, bands = [], [], []
-    svg = _apply(svg, live, repo, log, report, False, bands)
+    _apply(doc, live, repo, log, report, False, bands)
     if bands:                         # boxes whose Blocked by lines had no room: a band of free space under each, then once more
         for num, more in bands:
-            svg = make_room(svg, num, more, log, report)
-        svg = _apply(svg, live, repo, log, report, False)
-    svg = _apply(svg, live, repo, log, report, True)
-    tips = retitle_links(svg, live, repo)
-    if tips != svg:
+            make_room(doc, num, more, log, report)
+        _apply(doc, live, repo, log, report, False)
+    _apply(doc, live, repo, log, report, True)
+    if retitle_links(doc, live, repo):
         log.append('link tooltips: titles brought up to date')
-        svg = tips
-    return svg, log, sorted(set(report))
+    return log, sorted(set(report))
 
 
-def _append_note(blk, markup):
-    """The box markup with one note line (markup: its content) under its last note, or under its date line or merge line when it
-    has no note yet, the box NOTE_STEP px taller; None when it has no line of text to put it under."""
-    notes = (list(re.finditer(r'<text class="note" x="([\d.]+)" y="([\d.]+)"', blk)) or
-             sorted(re.finditer(r'<text class="(?:meta|mono)" x="([\d.]+)" y="([\d.]+)"', blk), key=lambda m: float(m.group(2))))
+def _append_note(b, el):
+    """Put the note line el (a text element; its x and y are set here) under the last note of box b, or under its date line or merge
+    line when it has no note yet; the box grows NOTE_STEP px. False when it has no line of text to put it under."""
+    notes = kids(b, 'text', 'note') or sorted(kids(b, 'text', 'meta') + kids(b, 'text', 'mono'), key=lambda t: dom.num(t, 'y'))
     if not notes:
-        return None
+        return False
     last = notes[-1]
-    end = blk.index('</text>', last.start()) + len('</text>')
-    line = '\n<text class="note" x="%s" y="%s">%s</text>' % (last.group(1), fmt(float(last.group(2)) + NOTE_STEP), markup)
-    return grow(blk[:end] + line + blk[end:], NOTE_STEP)
+    el.set('x', last.get('x'))
+    el.set('y', fmt(dom.num(last, 'y') + NOTE_STEP))
+    el.tail = '\n'
+    b.insert(list(b).index(last) + 1, el)
+    grow(b, NOTE_STEP)
+    return True
 
 
-def add_note(svg, num, text):
+def add_note(doc, num, text):
     """Box num gets one more note line, `text` (each #N a link, its tooltip the title of box N), and grows NOTE_STEP px; the arrows
     that end on its bottom follow it. Only where room_below() allows, and not on a collapsed box (its small form has no notes).
-    Returns (svg, None), or (svg unchanged, why)."""
-    bl = blocks(svg)
-    if num not in bl:
-        return svg, 'not a box'
-    a, b = bl[num]
-    blk = svg[a:b]
-    if 'data-collapsed="1"' in blk:
-        return svg, 'a collapsed box has no notes'
-    if not room_below(svg, bl, num, NOTE_STEP):
-        return svg, 'no %dpx of room below the box' % NOTE_STEP
-    meta = svgmeta.read(svg) or {}
-    live = {n: (v.get('github') or {}) for n, v in svgmeta.boxes(svg).items()}
-    new = _append_note(blk, _rich(text, meta.get('repo', ''), live))
-    if new is None:
-        return svg, 'no line of text to put the note under'
-    return follow_bottom(svg[:a] + new + svg[b:], rect_of(blk), NOTE_STEP), None
+    Returns None, or why it was not added."""
+    b = doc.box(num)
+    if b is None:
+        return 'not a box'
+    if dom.is_collapsed(b):
+        return 'a collapsed box has no notes'
+    if not room_below(doc, num, NOTE_STEP):
+        return 'no %dpx of room below the box' % NOTE_STEP
+    meta = svgmeta.read(doc) or {}
+    live = {n: (v.get('github') or {}) for n, v in svgmeta.boxes(doc).items()}
+    r = rect_of(b)
+    if not _append_note(b, _line('note', 0, 0, text, meta.get('repo', ''), live)):
+        return 'no line of text to put the note under'
+    follow_bottom(doc, r, NOTE_STEP)
+    return None
 
 
-def make_room(svg, num, more, log, report):
+def make_room(doc, num, more, log, report):
     """A band of `more` px of free space (band.py) just under box num: below its bottom, above the next box under it in its column and
     inside its own frame, at the first y that cuts no box, label or jump arc. The box can then grow; nothing else changes shape."""
     import band
-    bl = blocks(svg)
-    if num not in bl:
-        return svg
-    x, y, w, h = rect_of(svg[bl[num][0]:bl[num][1]])
-    hi = min([ry for n, (a, b) in bl.items() if n != num for rx, ry, rw, rh in [rect_of(svg[a:b])]
-              if rx < x + w and rx + rw > x and ry >= y + h] + [1e18])
-    own = [f for f in frames_of(svg) if f[0] <= x and x + w <= f[0] + f[2] and f[1] <= y and y + h <= f[1] + f[3]]
+    b = doc.box(num)
+    if b is None:
+        return
+    x, y, w, h = rect_of(b)
+    hi = min([ry for n, (rx, ry, rw, rh) in doc.box_rects().items() if n != num and rx < x + w and rx + rw > x and ry >= y + h] + [1e18])
+    own = [f for f in frames_of(doc) if f[0] <= x and x + w <= f[0] + f[2] and f[1] <= y and y + h <= f[1] + f[3]]
     if own:
         hi = min(hi, min(f[1] + f[3] for f in own))
-    at = band.free_y(svg, y + h + 0.5, hi)
+    at = band.free_y(doc, y + h + 0.5, hi)
     if at is None:
         report.append('#%d: needs %dpx more room below it and no band fits under it: move boxes, then refresh again' % (num, more))
-        return svg
+        return
     log.append('#%d: a band of %dpx inserted at y %s to make room (everything below moved down)' % (num, more, fmt(at)))
-    return band.insert(svg, at, more)
+    band.insert(doc, at, more)
 
 
-def _apply(svg, live, repo, log, report, pop, bands=None):
-    bl = blocks(svg, pop)
-    stated = blocks_stated(svg)
-    marks = (svgmeta.read(svg) or {}).get('label_marks') or []        # per chart: [{"label", "letter", "fill"}] (box_header.set_mark)
-    room_below_ = (lambda *a: True) if pop else room_below       # a pop-up grows over the picture: nothing to push
-    for num in sorted(bl):
+def _restate(b, have, want, x):
+    """The colours, dash and pill of box b from state `have` to state `want`."""
+    f0, s0, p0, w0, d0 = STY[have]
+    f1, s1, p1, w1, d1 = STY[want]
+    r = b.find(dom.T('rect'))
+    if r.get('fill') == f0 and r.get('stroke') == s0:
+        r.set('fill', f1)
+        r.set('stroke', s1)
+        if d1:
+            r.set('stroke-dasharray', '6 4')
+        elif 'stroke-dasharray' in r.attrib:
+            del r.attrib['stroke-dasharray']
+    for e in b.iter():                                    # the kind text (which holds the assignee) in the new stroke colour
+        st = e.get('style') if isinstance(e.tag, str) else None
+        if st and st.startswith('fill:%s' % s0):
+            e.set('style', 'fill:%s' % s1 + st[len('fill:%s' % s0):])
+    for ln in kids(b, 'line'):
+        if ln.get('stroke') == s0 and ln.get('stroke-opacity') == '0.35':
+            ln.set('stroke', s1)
+    pill = next((q for q in kids(b, 'rect') if q.get('height') == '20' and q.get('rx') == '10' and q.get('fill') == p0), None)
+    if pill is not None:
+        pill.set('x', fmt(x + 248 - w1))
+        pill.set('width', fmt(w1))
+        pill.set('fill', p1)
+    word = next((t for t in kids(b, 'text', 'pill') if t.text == have and t.get('style') == 'fill:%s' % f0), None)
+    if word is not None:
+        word.set('x', fmt(x + 248 - w1 / 2))
+        word.set('style', 'fill:%s' % f1)
+        word.text = want
+
+
+def _apply(doc, live, repo, log, report, pop, bands=None):
+    stated = blocks_stated(doc)
+    marks = (svgmeta.read(doc) or {}).get('label_marks') or []        # per chart: [{"label", "letter", "fill"}] (box_header.set_mark)
+    groups = doc.pops() if pop else doc.boxes()
+    room = (lambda num, dy, b: True) if pop else (lambda num, dy, b: room_below(doc, num, dy, b))   # a pop-up grows over the picture
+    for num in sorted(groups):
         l = live.get(num)
         if not l or l.get('missing'):
             continue
-        a, b = bl[num]
-        blk = svg[a:b]
-        before = blk
-        if '<rect class="mark"' in blk:                    # a mark-coloured border goes back to the state's own before any restyle
-            hv = (re.findall(r'>(open|closed|merged|waiting|draft)<', blk) or ['?'])[-1]
+        b = groups[num]
+        before = ET.tostring(b)
+        stroke0 = b.find(dom.T('rect')).get('stroke')      # the border as the box came (a mark border is put back below)
+        x, y, w, h = rect_of(b)
+        if kids(b, 'rect', 'mark'):                        # a mark-coloured border goes back to the state's own before any restyle
+            hv = pill_of(b)
             if hv in STY:
-                blk = border(blk, STY[hv][1])
-        compact = (not pop) and 'data-collapsed="1"' in blk       # the small form has no date line, merge line or notes
+                border(b, STY[hv][1])
+        compact = (not pop) and dom.is_collapsed(b)       # the small form has no date line, merge line or notes
         tag = '#%d%s' % (num, ' (pop-up)' if pop else '')
         kind = l['kind']
         want = pill_word(l['state'], kind)
-        have = (re.findall(r'>(open|closed|merged|waiting|draft)<', blk) or ['?'])[-1]
-        x, y, w, h = rect_of(blk)
-        if 'url(#stripes' in blk:
+        have = pill_of(b) or '?'
+        if any((r.get('fill') or '').startswith('url(#stripes') for r in kids(b, 'rect')):
             if want != 'closed':
                 report.append('#%d: closed pull request (stripes) is now %s: restyle by hand' % (num, want))
             continue
@@ -505,29 +540,21 @@ def _apply(svg, live, repo, log, report, pop, bands=None):
             report.append('#%d: pull request closed without merging: needs stripes, red cross and a supersedes or work-done-by arrow' % num)
             continue
         if have != want and have in STY and want in STY:
-            f0, s0, p0, w0, d0 = STY[have]
-            f1, s1, p1, w1, d1 = STY[want]
-            blk = blk.replace('fill="%s" stroke="%s" stroke-width="1.6"%s' % (f0, s0, DASH if d0 else ''),
-                              'fill="%s" stroke="%s" stroke-width="1.6"%s' % (f1, s1, DASH if d1 else ''), 1)   # no closing '/>': a collapsed rect has more attributes
-            blk = blk.replace('style="fill:%s' % s0, 'style="fill:%s' % s1)                    # the kind text, which holds the assignee
-            blk = blk.replace('stroke="%s" stroke-opacity="0.35"' % s0, 'stroke="%s" stroke-opacity="0.35"' % s1)
-            blk = re.sub(r'<rect x="[\d.]+" y="([\d.]+)" width="%s" height="20" rx="10" fill="%s"/>' % (re.escape(fmt(w0)), p0),
-                         lambda m: '<rect x="%s" y="%s" width="%s" height="20" rx="10" fill="%s"/>' % (fmt(x + 248 - w1), m.group(1), fmt(w1), p1), blk, count=1)
-            blk = re.sub(r'(<text class="pill" x=")[\d.]+(" y="[\d.]+" text-anchor="middle" style="fill:)%s(">)%s' % (f0, have),
-                         lambda m: m.group(1) + fmt(x + 248 - w1 / 2) + m.group(2) + f1 + m.group(3) + want, blk, count=1)
+            _restate(b, have, want, x)
             log.append('%s: pill %s -> %s' % (tag, have, want))
         elif have != want:
             report.append('#%d: pill %s, GitHub says %s: not patched' % (num, have, want))
             continue
         # date line (the small form of a collapsed box has none)
-        mm = None if compact else re.search(r'(<text class="meta" x="[\d.]+" y="([\d.]+)">opened )([\d-]+)( %s )(still open|closed [\d-]+|merged [\d-]+|draft[^<]*)(</text>)' % DOT, blk)
+        dl = None if compact else next((t for t in kids(b, 'text', 'meta') if (t.text or '').startswith('opened ')), None)
+        mm = re.match(r'opened ([\d-]+)( %s )(still open|closed [\d-]+|merged [\d-]+|draft.*)$' % DOT, dl.text or '') if dl is not None else None
         if mm:
             new = ('merged ' + l['mergedAt']) if l['state'] == 'merged' else ('closed ' + l['closedAt']) if l['state'] == 'closed' else 'still open'
-            opened = l.get('createdAt') or mm.group(3)              # dates in the reader's zone (refresh_meta.local_day)
-            if (mm.group(3), mm.group(5)) != (opened, new):
-                blk = blk[:mm.start(3)] + opened + mm.group(4) + new + blk[mm.end(5):]
-                log.append('%s: date line "opened %s %s" -> "opened %s %s"' % (tag, mm.group(3), mm.group(5), opened, new))
-            meta_y = float(mm.group(2))
+            opened = l.get('createdAt') or mm.group(1)              # dates in the reader's zone (refresh_meta.local_day)
+            if (mm.group(1), mm.group(3)) != (opened, new):
+                dl.text = 'opened ' + opened + mm.group(2) + new
+                log.append('%s: date line "opened %s %s" -> "opened %s %s"' % (tag, mm.group(1), mm.group(3), opened, new))
+            meta_y = dom.num(dl, 'y')
         else:
             meta_y = None
             if not compact:
@@ -535,123 +562,117 @@ def _apply(svg, live, repo, log, report, pop, bands=None):
         # merge line
         if kind == 'PR' and l['state'] == 'merged' and l.get('mergeSha') and meta_y is not None:
             text = 'merge %s (%s)' % (l['mergeSha'], authors_text(l['authors'])) if l['authors'] else 'merge %s' % l['mergeSha']
-            mono = re.search(r'(<text class="mono" x="[\d.]+" y="[\d.]+">)([^<]*)(</text>)', blk)
-            if mono:
+            if kids(b, 'text', 'mono'):
                 pass          # an existing merge line is kept: the diagram's author list may follow a convention that GitHub data does not carry
+            elif not room(num, 14, b):
+                report.append('#%d: merge line needs 14px more room below the box: rebuild or move boxes' % num)
             else:
-                tail = re.search(r'<text class="meta" x="([\d.]+)" y="%s">[^<]*</text>' % re.escape(mm.group(2)), blk)
-                if not room_below_(svg, bl, num, 14):
-                    report.append('#%d: merge line needs 14px more room below the box: rebuild or move boxes' % num)
-                else:
-                    blk = re.sub(r'(<text class="note" x="[\d.]+" y=")([\d.]+)(")', lambda m: m.group(1) + fmt(float(m.group(2)) + 14) + m.group(3), blk)
-                    ins = '\n<text class="mono" x="%s" y="%s">%s</text>' % (tail.group(1), fmt(meta_y + 14), text)
-                    blk = blk[:tail.end()] + ins + blk[tail.end():]
-                    blk = grow(blk, 14)
-                    log.append('%s: merge line added, box 14px taller' % tag)
+                for t in kids(b, 'text', 'note'):
+                    t.set('y', fmt(dom.num(t, 'y') + 14))
+                b.insert(list(b).index(dl) + 1, dom.E('text', {'class': 'mono', 'x': dl.get('x'), 'y': meta_y + 14}, text))
+                grow(b, 14)
+                log.append('%s: merge line added, box 14px taller' % tag)
         # a closing pull request that is a box
-        if not compact and kind == 'ISSUE' and l['state'] == 'closed' and 'Closed by' not in re.sub(r'<[^>]+>', '', blk):
+        if not compact and kind == 'ISSUE' and l['state'] == 'closed' and 'Closed by' not in dom.visible(b):
             prs = [p for p in l.get('rel', {}).get('closedBy', []) if p in live and p != num]
             # under the last note; a box with no note yet: under its date line or merge line (the lowest line of text)
             if prs:
-                new = _append_note(blk, 'Closed by PR %s.' % ' and '.join(link(repo, p, True, live[p]['title']) for p in prs[:2]))
-                if not room_below_(svg, bl, num, 14):
+                el = dom.E('text', {'class': 'note'}, 'Closed by PR ')
+                for k, p in enumerate(prs[:2]):
+                    if k:
+                        box_header.add_text(el, ' and ')
+                    el.append(link(repo, p, True, live[p]['title']))
+                box_header.add_text(el, '.')
+                if not room(num, 14, b):
                     report.append('#%d: closed by PR #%s: note line needs 14px more room below the box' % (num, prs[0]))
-                elif new is None:
+                elif not _append_note(b, el):
                     report.append('#%d: closed by PR #%s: no line of text to put the note under' % (num, prs[0]))
                 else:
-                    blk = new
                     log.append('%s: note "Closed by PR #%s." added, box 14px taller' % (tag, prs[0]))
         # the red cross on a closed issue: closed by hand, the work not done (rules.close_verdict decides, refresh_meta.py stores it)
         if kind == 'ISSUE' and l['state'] == 'closed' and l.get('closeVerdict'):
             v, why = l['closeVerdict']
-            crossed = bool(re.search(r'<line [^>]*stroke="#ff2a2a"', blk))
-            if v == 'done' and crossed:
-                blk = re.sub(r'\n?<line [^>]*stroke="#ff2a2a"[^>]*/>', '', blk)
+            cross = [ln for ln in kids(b, 'line') if ln.get('stroke') == '#ff2a2a']
+            if v == 'done' and cross:
+                for ln in cross:
+                    b.remove(ln)
                 log.append('%s: red cross removed (%s)' % (tag, why))
-            elif v == 'hand' and not crossed:
-                pm = re.search(r'<rect x="([\d.]+)" y="([\d.]+)" width="[\d.]+" height="20" rx="10" fill="#4e4b48"/>\n<text class="pill"[^\n]*', blk)
-                if pm:
-                    kx, ky = float(pm.group(1)) - 13, float(pm.group(2)) + 10
-                    cross = ''.join('\n<line x1="%s" y1="%s" x2="%s" y2="%s" stroke="#ff2a2a" stroke-width="2.8" stroke-linecap="round"/>' % (
-                        fmt(kx + s1 * 6), fmt(ky - 6), fmt(kx - s1 * 6), fmt(ky + 6)) for s1 in (-1, 1))
-                    blk = blk[:pm.end()] + cross + blk[pm.end():]
+            elif v == 'hand' and not cross:
+                pill = next((q for q in kids(b, 'rect') if q.get('height') == '20' and q.get('rx') == '10' and q.get('fill') == '#4e4b48'), None)
+                word = next((t for t in kids(b, 'text', 'pill')), None)
+                if pill is not None and word is not None:
+                    kx, ky = dom.num(pill, 'x') - 13, dom.num(pill, 'y') + 10
+                    at = list(b).index(word) + 1
+                    for j, s1 in enumerate((-1, 1)):
+                        b.insert(at + j, dom.E('line', {'x1': kx + s1 * 6, 'y1': ky - 6, 'x2': kx - s1 * 6, 'y2': ky + 6, 'stroke': '#ff2a2a',
+                                                        'stroke-width': '2.8', 'stroke-linecap': 'round'}))
                     log.append('%s: red cross added (%s)' % (tag, why))
                 else:
                     report.append('#%d: closed by hand (%s) but no closed pill found to put the cross beside' % (num, why))
             elif v == 'ask' and not pop:
                 report.append('ASK #%d: %s; %s now. Read its last comments, ask the user when they do not say, then: '
-                              'rules.py closed IN.svg %d hand|done "reason"' % (num, why, 'red cross' if crossed else 'no cross', num))
+                              'rules.py closed IN.svg %d hand|done "reason"' % (num, why, 'red cross' if cross else 'no cross', num))
         # assignee label
         if kind == 'ISSUE':
             names = l.get('assignees') or []
             label = '?' if not names else names[0] + (' +%d' % (len(names) - 1) if len(names) > 1 else '')
-            esc_label = label.replace('&', '&amp;').replace('<', '&lt;')
-            new_blk, old_label = box_header.set_who(blk, esc_label)          # the login is a tspan of the kind text (box_header.py)
-            if old_label is None:
-                am = re.search(r'(<text class="meta" x="[\d.]+" y="[\d.]+" style="fill:#[0-9a-f]{6};font-size:11.5px;font-weight:600">)([^<]*)(</text>)', blk)
-                if am:                                                          # a box still drawn the old way: run box_header.py restyle
-                    new_blk, old_label = blk[:am.start(2)] + esc_label + blk[am.end(2):], am.group(2)
-                    report.append('#%d: drawn the old way (separate arrow and name): run box_header.py restyle' % num)
-            if old_label is not None and old_label != esc_label:
-                blk = new_blk
+            old_label = box_header.who_of(b)                    # the login is a tspan of the kind text (box_header.py)
+            if old_label is not None and old_label != label:
+                box_header.set_who(b, label)
                 log.append('%s: assignee %s -> %s' % (tag, old_label, label))
         # label mark: a GitHub label the chart's metadata lists in "label_marks" (box_header.set_mark); the first listed wins
         if kind == 'ISSUE' and 'labels' in l:
             mk = next((m for m in marks if m.get('label') in l['labels']), None)
-            blk, changed = box_header.set_mark(blk, mk)
-            if changed:
+            if box_header.set_mark(b, mk):
                 log.append('%s: label mark %s' % (tag, ('"%s" (%s)' % (mk['letter'], mk['label'])) if mk else 'removed'))
             if mk and mk.get('border') and want == 'open':              # an open issue with this label: border in the mark's colour
-                nb = border(blk, mk['fill'])
-                if nb != blk:
-                    blk = nb
-                    if border(before, mk['fill']) != before:            # new, not the same border put back after the restyle step
-                        log.append('%s: border %s (%s)' % (tag, mk['fill'], mk['label']))
+                border(b, mk['fill'])
+                if stroke0 != mk['fill']:                               # new, not the same border put back after the restyle step
+                    log.append('%s: border %s (%s)' % (tag, mk['fill'], mk['label']))
         # the first line, on EVERY box: a login (or a wider pill) may no longer end before the pill. Only that is fixed: a header on
         # two lines that would fit on one again stays (harmless; the box and its pop-up keep the same form)
-        fit, n0, n1 = box_header.refit(blk)
+        n0, n1 = box_header.refit(b, dry=True)
         if n1 is not None and n1 > n0:
             if compact:                                                 # the keywords sit under the first line: collapse.py places them
                 report.append('#%d: its first line needs %d line(s) on a collapsed box: run collapse.py --set %d="<its keywords>" '
                               'again' % (num, n1, num))
             else:                                                       # a full box has room: the second line sits above the title
-                blk = fit
-                log.append('%s: first line on %d line(s) (%s)' % (tag, n1, box_header.who_of(blk)))
+                box_header.refit(b)
+                log.append('%s: first line on %d line(s) (%s)' % (tag, n1, box_header.who_of(b)))
         # title: a full box or a pop-up shows it (a collapsed box shows its keywords); rewrapped as draw.py wraps it (12.5px, 232px)
         if not compact and l.get('title'):
-            nb, dy, msg = retitle(blk, l['title'], repo, live)
-            if msg and dy > 0 and not room_below_(svg, bl, num, dy + rect_of(blk)[3] - h):     # with what this box grew already
+            trial = copy.deepcopy(b)
+            dy, msg = retitle(trial, l['title'], repo, live)
+            if msg and dy > 0 and not room(num, dy + rect_of(b)[3] - h, b):     # with what this box grew already
                 report.append('#%d: new title needs %dpx more room below the box: move boxes, then refresh again' % (num, dy))
             elif msg:
-                blk = nb
+                b[:] = list(trial)
                 log.append('%s: %s' % (tag, msg))
         # "Blocked by" notes, on EVERY box at each refresh (a blocker that closes changes the boxes it blocked, which GitHub does not
         # mark as updated): one line per blocker, bold while that block holds, struck once the box or that blocker is closed, or
         # once GitHub and the picture no longer state that block (blocker_holds)
         if not compact:
-            holds = lambda b, n=num: blocker_holds(n, b, live, stated)
-            nb, dyb, what = reblock(blk, l['state'] in ('open', 'draft'), holds, repo, live)
+            holds = lambda bl, n=num: blocker_holds(n, bl, live, stated)
+            nb, dyb, what = reblock(b, l['state'] in ('open', 'draft'), holds, repo, live)
             if what:
                 more = max(dyb, 0)                                      # fewer lines: the box keeps its height
-                if more and not room_below_(svg, bl, num, more + rect_of(blk)[3] - h):
+                if more and not room(num, more + rect_of(b)[3] - h, b):
                     if bands is not None:                               # apply() inserts a band under it, then runs again
                         bands.append((num, more))
                     else:
                         report.append('#%d: its Blocked by lines need %dpx more room below the box: move boxes, then refresh again' % (num, more))
                 else:
-                    blk = grow(nb, more) if more else nb
+                    if more:
+                        grow(nb, more)
+                    b[:] = list(nb)
                     log.append('%s: Blocked by lines: %s%s' % (tag, '; '.join(what), (', box %+dpx' % more) if more else ''))
         # report only: things that need thought
-        shown = box_header.kind_of(blk)
+        shown = box_header.kind_of(b)
         if shown and kind == 'ISSUE':
             wantk = 'UMBRELLA' if (l['rel']['children'] or re.search('umbrella', l['title'], re.I)) else 'ISSUE'
             if shown != wantk:
                 report.append('#%d: shows %s, the rule says %s: relabel by hand (the tag, the thick border and the inner frame)' % (num, shown, wantk))
-        if not compact and want in ('closed', 'merged') and re.search(r'\((?:open|draft)\)', re.sub(r'<[^>]+>', '', blk)):
+        if not compact and want in ('closed', 'merged') and re.search(r'\((?:open|draft)\)', dom.visible(b)):
             report.append('#%d: a note still says "(open)" or "(draft)": edit the note' % num)
-        if blk != before:
-            svg = svg[:a] + blk + svg[b:]
-            if not pop and rect_of(blk)[3] > h:            # the box grew: the arrows that come in from below follow its bottom edge
-                svg = follow_bottom(svg, (x, y, w, h), rect_of(blk)[3] - h)
-            bl = blocks(svg, pop)          # offsets moved
-    return svg
+        if ET.tostring(b) != before and not pop and rect_of(b)[3] > h:
+            follow_bottom(doc, (x, y, w, h), rect_of(b)[3] - h)   # the box grew: the arrows that come in from below follow its bottom

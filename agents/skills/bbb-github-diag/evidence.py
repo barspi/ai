@@ -2,7 +2,7 @@
 """Gather the GitHub evidence of one revision ONCE (lineage.py): the records and texts every later step needs, in as few calls as the
 data allows, into one JSON file that the rest of the run reads instead of GitHub.
 
-    ev = evidence.gather(repo, svg_text, adds, run_start, full=False)   # {records, texts, touched, search, discover, head, since}
+    ev = evidence.gather(repo, doc, adds, run_start, full=False)   # doc: dom.Doc; {records, texts, touched, search, discover, head, since}
 
 Stamps (STAMP_CHUNK items a query, STAMP_WORKERS at a time; one query for a chart of today's size): the default branch head and the
 updatedAt of every box and every --add item. A box whose updatedAt equals the one its data-github keeps, in the current record form
@@ -105,14 +105,14 @@ def read_full(owner, name, nums):
     return out
 
 
-def gather(repo, svg_text, adds, run_start, full=False):
+def gather(repo, doc, adds, run_start, full=False):
     """The evidence of one run (module docstring). adds: the numbers the user asked to add. Returns a dict that json.dump can write."""
     if not REPO_RE.match(repo or ''):
         sys.exit('not a repository name: %r' % repo)
     owner, name = repo.split('/')
-    boxes = sorted({int(n) for n in re.findall(r'<g id="n(\d+)"', svg_text)})
-    kept = {n: r['github'] for n, r in svgmeta.boxes(svg_text).items() if r.get('github')}
-    meta = svgmeta.read(svg_text) or {}
+    boxes = sorted(doc.boxes())
+    kept = {n: r['github'] for n, r in svgmeta.boxes(doc).items() if r.get('github')}
+    meta = svgmeta.read(doc) or {}
     since = meta.get('lastRun') or max([v.get('updatedAt', '') for v in kept.values()] + ['1970-01-01T00:00:00Z'])
     if not TIME_RE.match(since):
         sys.exit('the metadata block keeps a lastRun that is not a GitHub time: %r' % since)
@@ -134,7 +134,7 @@ def gather(repo, svg_text, adds, run_start, full=False):
     records = {n: kept[n] for n in boxes if n not in touched and n not in stale and n not in missing}
     records.update({n: {'missing': True} for n in missing})
     # the discover candidates: new, closed or merged since `since`, not boxes, and linked to a box by a #N either way
-    disc = refresh_meta.discover_lines(svg_text, {**records, **{n: {} for n in touched + stale}}, since, meta, found)
+    disc = refresh_meta.discover_lines(doc, {**records, **{n: {} for n in touched + stale}}, since, meta, found)
     linked = [int(m.group(1)) for m in (re.match(r'#(\d+) ', ln) for ln in disc) if m]
     need = sorted(set(touched) | set(stale) | {n for n in adds if n not in boxes and n not in missing} | set(linked))
     texts = {}

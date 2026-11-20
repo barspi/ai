@@ -39,11 +39,11 @@ at the next refresh_meta.py.
 Prints every new box as `x y w h`, and a PROBLEM line for whatever it could not do (no free space, no path, no room for a label): say so
 to the user; do not draw it worse by hand.
 """
-import json, math, os, re, sys, tempfile
+import json, math, os, sys, tempfile
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import draw, hops, model, route, rules, svgmeta
+import dom, draw, hops, model, route, rules, svgmeta
 
 STEP = 10
 GAP_X = 205
@@ -102,20 +102,20 @@ def _next_spots(sc, w, h, near, frame):
     return out + [(0, nh + COLUMN_GAP), (0, -h - COLUMN_GAP)]
 
 
-def next_to_near(text, w, h, near, frame, fname, num):
-    """A spot next to `near` (next_to) for a new w x h box in `frame` (found again by its title fname after a push), and the text:
-    a free spot (is_free), else room made by pushing the boxes that sit in a spot (beside near level with it, right under it, right
-    above it) along their column, away from near (beside it: those above the spot's middle up, the others down), each by what it
-    lacks of ROW_GAP (push.push_box: what
-    they would hit moves too, inside the frame). Each spot's push is settled (its cut arrows routed again) and scored by push._best:
-    total displacement plus the growth of the arrows it cut, the least wins. First no push may grow the frame; then one may (the
-    frame grows from the pushed boxes' row). Returns (text, (x, y) or None, description of the push or '')."""
+def next_to_near(doc, w, h, near, frame, fname, num):
+    """A spot next to `near` (next_to) for a new w x h box in `frame` (found again by its title fname after a push): a free spot
+    (is_free), else room made by pushing the boxes that sit in a spot (beside near level with it, right under it, right above it)
+    along their column, away from near (beside it: those above the spot's middle up, the others down), each by what it lacks of
+    ROW_GAP (push.push_box: what they would hit moves too, inside the frame). Each spot's push is made on a copy of the document,
+    settled (its cut arrows routed again) and scored by push._best: total displacement plus the growth of the arrows it cut, the
+    least wins and is kept in doc. First no push may grow the frame; then one may (the frame grows from the pushed boxes' row).
+    Returns ((x, y) or None, description of the push or '')."""
     import frames, push
-    sc, _ = model.read(text)
+    sc, _ = model.read(doc)
     nx, ny = sc.boxes[near][:2]
     for dx, dy in _next_spots(sc, w, h, near, frame):
         if is_free(sc, (nx + dx, ny + dy, w, h), frame):
-            return text, (nx + dx, ny + dy), ''
+            return (nx + dx, ny + dy), ''
     nh = sc.boxes[near][3]
     offsets = [(*_next_spots(sc, w, h, near, frame)[0], None), (0, nh + COLUMN_GAP, 'bottom'), (0, -h - COLUMN_GAP, 'top')]
 
@@ -134,7 +134,7 @@ def next_to_near(text, w, h, near, frame, fname, num):
                      for n, sd in ways.items()]
             if not moves or max(d for _, _, d in moves) > push.PUSH_MAX:
                 continue
-            p = push._apply(text, moves)
+            p = push._apply(doc, moves)
             if p is None or (p.grown and not grow):
                 continue
             sets.append(p)
@@ -146,12 +146,12 @@ def next_to_near(text, w, h, near, frame, fname, num):
             r = (x2 + dx, y2 + dy, w, h)
             ok = not any(intersects(r, b, ROW_GAP) for n, b in s2.boxes.items()) and (fr2 is None or inside_frame(r, fr2))
             return t if ok else None
-        t, p = push._best(text, None, sets, judge)
+        p = push._best(doc, None, sets, judge)
         if p:
-            _, _, (x2, y2) = spot_of(t)
+            _, _, (x2, y2) = spot_of(doc)
             dx, dy = where[id(p)]
-            return t, (x2 + dx, y2 + dy), push._describe('room next to', (near, num, 'for'), p)
-    return text, None, ''
+            return (x2 + dx, y2 + dy), push._describe('room next to', (near, num, 'for'), p)
+    return None, ''
 
 
 def place(sc, w, h, near, going_right, frame, partners=()):
@@ -244,28 +244,28 @@ def bottom_spot(sc, w, h, near, frame):
     return best[1] if best else None
 
 
-def make_room(text, frame, spot, h, near, rounds=3):
+def make_room(doc, frame, spot, h, near, rounds=3):
     """Grow `frame` for the spot bottom_spot chose and settle the push before the box goes in: the arrows the push cut are routed
     again at once (model.route_arrows; one with no path keeps its old markup). Then the spot is checked against the picture as it
     now is, every arrow included: when an arrow runs there, the spot moves down at most two box heights to a free place (the frame
-    grows again when it must); else it stays, and main() routes again the arrows the box lands on (model.settle). The frame is
-    found again by its title; when routing the cut arrows inflated it (frames.inflate moves things), the spot is chosen again.
-    Returns (text, (x, y), px grown in all, [PROBLEM lines])."""
+    grows again when it must); else it stays, and add() routes again the arrows the box lands on (model.settle). The frame is found
+    again by its title; when routing the cut arrows inflated it (frames.inflate moves things), the spot is chosen again. Changes
+    doc; returns ((x, y), px grown in all, [PROBLEM lines])."""
     import frames
     x, y, need = spot
     grown, problems = 0.0, []
-    name = frames.name_of(text, frame)
+    name = frames.name_of(doc, frame)
     for _ in range(rounds):
         if need > 0:
-            frame = frames.by_name(text, name)
-            push = frames.grow(text, frame, need)
-            text, cut = model.take_out(push.text, push.cut, keep=push.cut)
-            res = model.route_arrows(text, cut)
-            text, grown = res.text, grown + need
+            frame = frames.by_name(doc, name)
+            push = frames.grow(doc, frame, need)
+            cut = model.take_out(doc, push.cut, keep=push.cut)
+            res = model.route_arrows(doc, cut)
+            grown += need
             problems += ['NO PATH for #%s %s #%s after a frame grew (%s): its old path stays, and check_diag.py fails it'
                          % (a, k, b, why) for a, b, k, why in res.failed]
-        sc, _ = model.read(text)
-        now = frames.by_name(text, name)
+        sc, _ = model.read(doc)
+        now = frames.by_name(doc, name)
         if now[:2] != frame[:2] or now[2] != frame[2]:      # inflated while its cut arrows were routed: choose the spot again
             again = bottom_spot(sc, draw.BOX_W, h, near, now)
             x, y = again[:2] if again else (x, y)
@@ -276,37 +276,7 @@ def make_room(text, frame, spot, h, near, rounds=3):
         y, need = free, float(math.ceil(max(0.0, free + h + frames.BOTTOM_PAD - (frame[1] + frame[3]))))
         if need == 0:
             break
-    return text, (x, y), grown, problems
-
-
-def insert_box(text, markup, before_boxes=False):
-    """Insert lines of markup: a box after the last box (before the first label, which is drawn over the boxes); with before_boxes,
-    an arrow before the first box (arrows are drawn under the boxes)."""
-    ls = text.split('\n')
-    if before_boxes:
-        k = next(i for i, l in enumerate(ls) if l.startswith('<g id="n'))
-    else:
-        k = next((i for i, l in enumerate(ls) if re.match(r'<rect [^>]*fill="#fffdf7"', l)), None)
-        if k is None:
-            k = max(i for i, l in enumerate(ls) if l == '</g>' and any(x.startswith('<g id="n') for x in ls[max(0, i - 60):i])) + 1
-    ls[k:k] = markup.split('\n') if isinstance(markup, str) else markup
-    return '\n'.join(ls)
-
-
-def move_legend(lines, dx):
-    """Shift the legend block (between <!--legend--> markers, else from its background rectangle to the first line that is not part of it)."""
-    a = next((i for i, l in enumerate(lines) if l == '<!--legend-->'), None)
-    if a is not None:
-        b = lines.index('<!--/legend-->')
-        rng = range(a + 1, b)
-    else:
-        a = next(i for i, l in enumerate(lines) if 'fill="#fbfaf6"' in l and 'rx="14"' in l)
-        b = a
-        while b + 1 < len(lines) and re.match(r'<(text class="(lg|lgb|pill)"|line |rect )', lines[b + 1]):
-            b += 1
-        rng = range(a, b + 1)
-    for i in rng:
-        lines[i] = re.sub(r'\b(x|x1|x2)="(-?[\d.]+)"', lambda m: '%s="%s"' % (m.group(1), draw.fmt(float(m.group(2)) + dx)), lines[i])
+    return (x, y), grown, problems
 
 
 def main():
@@ -321,20 +291,20 @@ def main():
     records = {}
     if snap:
         records = {k: v for k, v in json.load(open(snap)).items() if isinstance(v, dict) and 'title' in v}
-    s = add(open(src, encoding='utf-8').read(), json.load(open(spec_path, encoding='utf-8')), records, src)
-    open(out, 'w', encoding='utf-8').write(s)
+    doc = dom.load(src)
+    add(doc, json.load(open(spec_path, encoding='utf-8')), records, src)
+    doc.write(out)
     print('wrote %s' % out)
     print('next: check_diag.py %s <previous revision>' % out)
 
 
-def add(text, spec, records=None, src='the diagram'):
+def add(doc, spec, records=None, src='the diagram'):
     """The work of this script on a diagram in memory (lineage.py calls it in its own process): the boxes and arrows of `spec` placed
-    and routed in `text`. records {str(num): GitHub record} for data-github. Prints what it does and a PROBLEM line for what it could
-    not do; stops (SystemExit) on a spec error. Returns the new text."""
+    and routed in the document. records {str(num): GitHub record} for data-github. Prints what it does and a PROBLEM line for what it
+    could not do; stops (SystemExit) on a spec error. Changes doc."""
     if not spec.get('repo'):
         sys.exit('the spec needs "repo": "owner/name" (the links of the new boxes point there)')
-    sc, info = model.read(text)
-    lines = info['lines']
+    sc, info = model.read(doc)
     titles = dict(info['titles'])
     records = dict(records or {})
     titles.update({k: v['title'] for k, v in records.items()})
@@ -344,22 +314,20 @@ def add(text, spec, records=None, src='the diagram'):
             sys.exit('#%s is already in %s' % (b['num'], src))
     prs = set(info['prs']) | {b['num'] for b in spec.get('boxes', []) if draw.STY[b['state']]['kind'] == 'PR'}
     ctx = draw.Ctx(spec['repo'], titles, prs)
-    kept = svgmeta.boxes(text)
+    kept = svgmeta.boxes(doc)
     placed_frame = {n: v['frame'] for n, v in kept.items()}         # the frame of every box, for the vote of rules.frame_for
-    roots = (svgmeta.read(text) or {}).get('roots', ())
+    roots = (svgmeta.read(doc) or {}).get('roots', ())
     spec_arrows = [(a['from'], a['to'], a['kind']) for a in spec.get('arrows', [])]
 
-    import collapse, frames
+    import frames
     problems, nopath, pending = [], [], []
     for b in spec.get('boxes', []):
-        lines = text.split('\n')
-        _, _, _, frs = collapse.parse(text)
-
         def frame_by_name(name):
             """The frame whose visible title is `name`, else the first whose title contains it (case ignored)."""
-            full = [f for f in frs if svgmeta.frame_name(lines[f['tl']]) == name]
-            f = full[0] if full else next(f for f in frs if name.lower() in svgmeta.frame_name(lines[f['tl']]).lower())
-            return (f['x'], f['y'], f['w'], f['h']), f
+            fs = doc.frames()
+            full = [f for f in fs if dom.frame_name(f) == name]
+            f = full[0] if full else next(f for f in fs if name.lower() in dom.frame_name(f).lower())
+            return dom.frame_rect(f), f
         h = draw.box_height(b)
         fr, fobj = (None, None)
         mine = [e for e in spec_arrows if b['num'] in e[:2]]
@@ -372,10 +340,11 @@ def add(text, spec, records=None, src='the diagram'):
         if 'near' not in b:
             b = dict(b, near=rules.near_for(b['num'], mine, set(sc.boxes)))
         placed_frame[b['num']] = b.get('frame') or None
+        fname = None
         if b.get('frame'):
             try:
                 fr, fobj = frame_by_name(b['frame'])
-                fname = svgmeta.frame_name(lines[fobj['tl']])          # the frame is found by its title from here on
+                fname = dom.frame_name(fobj)                         # the frame is found by its title from here on
             except StopIteration:
                 sys.exit('no frame with "%s" in its title' % b['frame'])
         if 'x' in b and 'y' in b:
@@ -393,20 +362,20 @@ def add(text, spec, records=None, src='the diagram'):
                 {a.get('from'), a.get('to')} == {b['num'], near} and a.get('kind') in ADJACENT_KINDS for a in spec.get('arrows', []))
             spot, at_bottom = None, False
             if strong:                                                # next to `near`, making room there when it must
-                text, spot, how = next_to_near(text, draw.BOX_W, h, near, fr, fname if fobj else None, b['num'])
+                spot, how = next_to_near(doc, draw.BOX_W, h, near, fr, fname, b['num'])
                 if how:
                     print('PUSH', how)
-                sc, _ = model.read(text)
-                fr = frames.by_name(text, fname) if fobj else None
+                sc, _ = model.read(doc)
+                fr = frames.by_name(doc, fname) if fname else None
             if spot is None:
                 spot = place(sc, draw.BOX_W, h, near, going_right, fr, partners)
             if spot is None and fr is not None:                       # the frame is full: its bottom, beside `near`; the frame grows
                 bs = bottom_spot(sc, draw.BOX_W, h, near, fr)
                 if bs:
-                    text, spot, px, lost = make_room(text, fr, bs, h, near)
-                    print('frame "%s" grown %spx; what lies below moved down' % (fobj['name'], draw.fmt(px)))
+                    spot, px, lost = make_room(doc, fr, bs, h, near)
+                    print('frame "%s" grown %spx; what lies below moved down' % (fname, draw.fmt(px)))
                     problems += lost
-                    sc, _ = model.read(text)
+                    sc, _ = model.read(doc)
                     at_bottom = True
             if spot is not None and near in sc.boxes and (strong or at_bottom) and not next_to(spot, draw.BOX_W, h, sc.boxes[near]):
                 problems.append('#%s landed at (%s, %s), not next to #%s: decide a place yourself ("x", "y" in the spec), or move boxes'
@@ -415,32 +384,29 @@ def add(text, spec, records=None, src='the diagram'):
                 problems.append('NO FREE SPACE for #%s: decide a place yourself ("x", "y" in the spec)' % b['num'])
                 continue
             x, y = spot
-        b = dict(b, frame=fname if fobj else None, github=records.get(str(b['num'])) or b.get('github'))
-        markup, hh = draw.box(ctx, b, x, y)
-        before_box = text
-        text = insert_box(text, markup)
-        text, n_moved, more = model.settle(before_box, text)   # an arrow the box landed on is routed again round it
+        b = dict(b, frame=fname, github=records.get(str(b['num'])) or b.get('github'))
+        el, hh = draw.box(ctx, b, x, y)
+        before_box = doc.copy()
+        doc.add_box(el)
+        n_moved, more = model.settle(before_box, doc)          # an arrow the box landed on is routed again round it
         problems += more
         if n_moved:
             print('#%s: %d arrows it landed on routed again' % (b['num'], n_moved))
         print('#%s: x %s y %s w %s h %s  (bottom %s)' % (b['num'], draw.fmt(x), draw.fmt(y), draw.BOX_W, draw.fmt(hh), draw.fmt(y + hh)))
         if fr is not None:                                            # a box given by hand, lower than the frame: the frame grows
-            cur = frames.by_name(text, fname)
+            cur = frames.by_name(doc, fname)
             need = y + hh + frames.BOTTOM_PAD - (cur[1] + cur[3])
             if need > 0:
-                push = frames.grow(text, cur, need, members={b['num']})
-                text, cut = model.take_out(push.text, push.cut, keep=push.cut)
-                pending += cut
-        sc, _ = model.read(text)
+                push = frames.grow(doc, cur, need, members={b['num']})
+                pending += model.take_out(doc, push.cut, keep=push.cut)
+        sc, _ = model.read(doc)
 
-    sc, info = model.read(text)
+    sc, info = model.read(doc)
     leg = info['legend']
     maxx = max(r[0] + r[2] for r in sc.boxes.values())
     if leg and maxx + 60 > leg[0]:                       # the legend keeps its place right of the farthest box: move it with the new column
         dx = maxx + 60 - leg[0]
-        lines = text.split('\n')
-        move_legend(lines, dx)
-        text = '\n'.join(lines)
+        dom.shift(doc.legend_g, dx, 0)
         print('legend moved %s px to the right' % draw.fmt(dx))
     drawn = set()
     for a in spec.get('arrows', []):
@@ -449,19 +415,20 @@ def add(text, spec, records=None, src='the diagram'):
             sys.exit('unknown arrow word "%s": use one of %s' % (kind, ', '.join(draw.EDGE)))
         if 'points' in a:                                    # a shape the user asked for: drawn as given
             pts = [tuple(p) for p in a['points']]
-            lab = tuple(a['label']) if 'label' in a else route.place_label(model.read(text)[0], pts, kind)
-            text = insert_box(text, [draw.arrow(pts, kind, a['from'], a['to'])] + (draw.label(kind, *lab) if lab else []), before_boxes=True)
+            lab = tuple(a['label']) if 'label' in a else route.place_label(model.read(doc)[0], pts, kind)
+            el = draw.arrow(pts, kind, a['from'], a['to'])
+            doc.add_arrow(el)
+            if lab:
+                doc.add_label(draw.label(kind, lab[0], lab[1], None, el.get('id')))
             drawn.add((a['from'], a['to']))
             continue
         if a['from'] not in sc.boxes or a['to'] not in sc.boxes:
             problems.append('arrow #%s -> #%s names a box that is not in the diagram' % (a['from'], a['to']))
             continue
-        text, p = model.new_arrow(text, a['from'], a['to'], kind)
-        pending.append(p)
+        pending.append(model.new_arrow(doc, a['from'], a['to'], kind))
     # the router picks the sides (every pair at once, the cheapest path); an arrow inside one frame never leaves it, and its frame
-    # grows when it has no room (model.route_arrows, frames.grow); each path leaves room for its label where it can
-    res = model.route_arrows(text, pending)
-    s = res.text
+    # grows when it has no room (model.route_arrows, frames.inflate); each path leaves room for its label where it can
+    res = model.route_arrows(doc, pending)
     new_pairs = {(a['from'], a['to']) for a in spec.get('arrows', [])}
     for a_, b_, kind, why in res.failed:
         if (a_, b_) in new_pairs:
@@ -476,35 +443,32 @@ def add(text, spec, records=None, src='the diagram'):
     problems += ['WARN: #%s -> #%s: no path of the cheapest had room for the full label' % (a_, b_) for a_, b_, _, room in res.routed if not room]
     problems += [model.no_label(x) for x in res.unlabelled]
     drawn |= {(a_, b_) for a_, b_, _, _ in res.routed}
-    sc, _ = model.read(s)
-    W = int(re.match(r'<svg [^>]*width="(\d+)"', s).group(1))
-    nW = max([W] + [int(r[0] + r[2]) + 80 for r in sc.boxes.values()] + [int(x) + 80 for pts in sc.arrows for x, _ in pts])
-    if nW != W:
-        m = re.match(r'<svg [^>]*width="(\d+)" height="(\d+)" viewBox="0 0 \d+ \d+"', s)
-        H = int(m.group(2))
-        s = s.replace('width="%d" height="%d" viewBox="0 0 %d %d"' % (W, H, W, H), 'width="%d" height="%d" viewBox="0 0 %d %d"' % (nW, H, nW, H), 1)
-        s = re.sub(r'<rect x="0" y="0" width="%d" height="%d" fill="(#[0-9a-f]{6})"/>' % (W, H),
-                   lambda q: '<rect x="0" y="0" width="%d" height="%d" fill="%s"/>' % (nW, H, q.group(1)), s, count=1)
+    sc, _ = model.read(doc)
+    W, H = doc.size()
+    nW = max([int(W)] + [int(r[0] + r[2]) + 80 for r in sc.boxes.values()] + [int(x) + 80 for pts in sc.arrows for x, _ in pts])
+    if nW != int(W):
+        doc.set_size(nW, None)
         print('canvas width %d -> %d' % (W, nW))
     # second pass: each new arrow was routed before the boxes and arrows after it in the spec were placed, so a cheaper path may
     # exist now (route.path_cost); reroute.reroute keeps a new path only when it costs less
     import reroute
-    s, better, _ = reroute.reroute(s, sorted(drawn & new_pairs), improve=True)
+    better, _ = reroute.reroute(doc, sorted(drawn & new_pairs), improve=True)
     if better:
-        s, nolab = model.finish(s, [(d[0], d[1]) for d in better])
+        nolab = model.finish(doc, [(d[0], d[1]) for d in better])
         for a_, b_, bends, _, old_bends in better:
             print('routed again: #%d -> #%d, %d bends (was %d)' % (a_, b_, bends, old_bends))
         problems += [model.no_label(x) for x in nolab]
-    meta = svgmeta.read(s)
+    meta = svgmeta.read(doc)
     if meta is None:
         problems.append('%s has no metadata block (drawn before svgmeta.py): run svgmeta.py migrate on it first' % src)
     else:
         meta['nopath'] = [x for x in meta['nopath'] if (x['from'], x['to']) not in drawn]      # drawn now: no longer "not drawn"
         for x, y, kind in nopath:
             svgmeta.add_nopath(meta, x, y, kind, 'no clean path when it was added')
-        s = svgmeta.write(s, meta)
+        svgmeta.write(doc, meta)
     used = {a['kind'] for a in spec.get('arrows', [])}
-    missing = [k for k in used if '>%s<' % draw.esc(k) not in s]
+    shown = {t.text for t in (doc.legend_g if doc.legend_g is not None else []) if dom.tag(t) == 'text'}
+    missing = [k for k in used if k not in shown]
     if missing:
         problems.append('the legend has no line for: %s (add one)' % ', '.join(missing))
     print('added: %d boxes, %d arrows' % (len(spec.get('boxes', [])), len(drawn & new_pairs)))
@@ -512,7 +476,6 @@ def add(text, spec, records=None, src='the diagram'):
         print('PROBLEM', p)
     print('inflate: %d calls, %.3f s' % (frames.STATS['inflate'], frames.STATS['inflate_secs']))
     print(__import__('push').report(), end='')
-    return s
 
 
 if __name__ == '__main__':

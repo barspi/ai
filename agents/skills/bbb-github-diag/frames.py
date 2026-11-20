@@ -3,9 +3,8 @@
 operation that makes room in a frame; model.route_arrows (used by add_nodes.py, move.py, reroute.py and build.py) and add_nodes.py's
 placement call it.
 
-    push = frames.grow(svg_text, frame_rect, dy)
-    push.text       the diagram with the frame grown and everything below moved
-    push.cut        line indexes of the arrows that must be routed again (model.route_arrows takes them out and routes them)
+    push = frames.grow(doc, frame_rect, dy)     # changes the document (dom.Doc)
+    push.cut        path elements of the arrows that must be routed again (model.take_out takes them out, model.route_arrows routes them)
 
 The rule (a cascade over the frames and the boxes, each a rigid block, everything moved by the same dy):
 1. the frame grows dy at its bottom, and so does every frame that holds it;
@@ -19,13 +18,13 @@ do not overlap after. The canvas grows when the lowest thing moved needs it (CAN
 Arrows: one whose two ends are on moved boxes moves with them, jump arcs and label included. One with a single end on a moved box is
 cut: it must be routed again. One with neither end moved is cut too when a stretch of it meets the old or the new place of anything
 moved, or the band the frame grew by: its route ran through what moved, or now runs through what came. The others do not change.
-Lines are edited in place, never added or removed, so line indexes the caller holds stay valid. No arrow is routed here.
+Elements are changed in place (attributes), never added or removed, so elements the caller holds stay valid. No arrow is routed here.
 """
-import math, os, re, sys, tempfile, time
+import math, os, sys, tempfile, time
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from typing import NamedTuple
-import collapse, draw
+import dom
 
 TOUCH = 1.0              # px: two blocks that share no more than this of x (or of y) do not touch
 CANVAS_BOTTOM = 80       # px of page below the lowest frame or box (collapse.py keeps the same)
@@ -35,14 +34,9 @@ LEFT_EDGE = 30           # px: nothing is pushed further left than this; the pic
 
 
 class Push(NamedTuple):
-    text: str
-    moved: frozenset         # numbers of the boxes that moved down
+    moved: frozenset         # numbers of the boxes that moved
     frames: tuple            # (old rect, new rect) of every frame that grew or moved
-    cut: tuple               # line indexes of the arrows to route again
-
-
-def _rect(u):
-    return u['x'], u['y'], u['w'], u['h']
+    cut: tuple               # path elements of the arrows to route again (model.take_out)
 
 
 def _holds(f, r):
@@ -159,36 +153,13 @@ def cascade_gap(frames, blocks, grown_frame, d, members=(), kind=lambda key: 'b'
     return grow, move_f, move_b
 
 
-def _arrow_points(line):
-    d = line.split('"')[1]
-    return [(float(a), float(b)) for a, b in re.findall(r'(-?[\d.]+),(-?[\d.]+)', re.sub(r'A[^L]*', '', d))]
-
-
-def _shift_path(line, dx, dy):
-    """The arrow line with every point of its path moved by dx, dy (the arc flags and radii have no comma, so they stay)."""
-    d = line.split('"')[1]
-    nd = re.sub(r'(-?[\d.]+),(-?[\d.]+)', lambda m: '%s,%s' % (collapse.fmt(float(m.group(1)) + dx), collapse.fmt(float(m.group(2)) + dy)), d)
-    return line.replace('d="%s"' % d, 'd="%s"' % nd, 1)
-
-
-def labels_of(lines, idxs):
-    """{arrow line index: range of the line indexes of its label} for the arrows on the lines idxs: a label of its word centred on one
-    of its stretches (an arrow with none is left out). One pass over the labels for all the arrows."""
-    import svgmeta
-    labels = [(j, lab) for j, lab in ((j, draw.label_at(lines, j)) for j in range(len(lines)) if lines[j].startswith('<rect')) if lab]
-    out, taken = {}, set()
-    for i in idxs:
-        at = svgmeta.arrow_of(lines[i])
-        segs = _segments(_arrow_points(lines[i]))
-        for j, lab in labels:
-            if j in taken or (at is not None and lab[5] != at[2]):
-                continue
-            cx, cy = lab[0] + lab[2] / 2, lab[1] + lab[3] / 2
-            if any((o == 'h' and abs(c - cy) < 1 and lo - 1 <= cx <= hi + 1) or (o == 'v' and abs(c - cx) < 1 and lo - 1 <= cy <= hi + 1)
-                   for o, c, lo, hi in segs):
-                out[i] = range(j, j + 1 + lab[4])
-                taken.add(j)
-                break
+def labels_of(doc, paths):
+    """{id(path): its label group} for the arrows `paths` that have one (the label names its arrow: data-arrow)."""
+    out = {}
+    for p in paths:
+        lab = doc.label_of(p)
+        if lab is not None:
+            out[id(p)] = lab
     return out
 
 
@@ -204,60 +175,48 @@ def _grown(r, side, d):
     return {'bottom': (x, y, w, h + d), 'top': (x, y - d, w, h + d), 'right': (x, y, w + d, h), 'left': (x - d, y, w + d, h)}[side]
 
 
-def _set_rect(line, r):
-    for k, v in zip(('x', 'y', 'width', 'height'), r):
-        line = re.sub(r'\b%s="[\d.-]+"' % k, '%s="%s"' % (k, collapse.fmt(v)), line, count=1)
-    return line
-
-
-def grow(text, frame, d, members=(), side='bottom'):
+def grow(doc, frame, d, members=(), side='bottom'):
     """Grow the frame whose rectangle is `frame` (x, y, w, h) by d px on `side` (bottom, top, left, right) and push away what lies
     on that side (module docstring: the cascade, with the picture turned so that the side is the bottom). members: boxes that belong
     to the frame although they lie outside it (a box it grows to hold); they stay where they are. When the push would take something
-    past the top or the left edge of the picture, the whole picture moves the other way instead (translate). Returns a Push."""
-    lines, box, pop, fr = collapse.parse(text)
-    rects = [_rect(f) for f in fr]
+    past the top or the left edge of the picture, the whole picture moves the other way instead (translate). Changes doc; returns a
+    Push."""
+    fr = doc.frames()
+    rects = [dom.frame_rect(f) for f in fr]
     hit = [k for k, r in enumerate(rects) if all(abs(a - b) < .5 for a, b in zip(r, frame))]
     if not hit:
         raise ValueError('no frame at %s' % (frame,))
-    boxes = {n: _rect(b) for n, b in box.items()}
+    boxes = doc.box_rects()
     turn = _TURN[side]
     grow_k, move_k, move_b = cascade([turn(r) for r in rects], {n: turn(r) for n, r in boxes.items()}, turn(rects[hit[0]]), members)
     dx, dy = (d * v for v in _WAY[side])
-    out = list(lines)
     changes = []
     for k in grow_k | move_k:
-        f, old = fr[k], rects[k]
+        old = rects[k]
         new = (old[0] + dx, old[1] + dy, old[2], old[3]) if k in move_k else _grown(old, side, d)
-        out[f['rl']] = _set_rect(out[f['rl']], new)
-        out[f['tl']] = collapse.shift_line(out[f['tl']], new[0] - old[0], new[1] - old[1])
+        dom.set_frame_rect(fr[k], new)
         changes.append((old, new))
     for n in move_b:
-        b = box[n]
-        for a, z in [(b['a'], b['b'])] + ([pop[n]] if n in pop else []):
-            for i in range(a, z + 1):
-                out[i] = collapse.shift_line(out[i], dx, dy)
+        doc.move_box(n, dx, dy)
     # what changed place: old and new rectangles of the moved blocks, and the band each grown frame gained
     moved = [rects[k] for k in move_k] + [boxes[n] for n in move_b]
     swept = moved + [(r[0] + dx, r[1] + dy, r[2], r[3]) for r in moved]
     swept += [_band(rects[k], side, d) for k in grow_k]
-    cut, rigid = [], []
-    for i, ln in enumerate(lines):
-        if not (ln.startswith('<path d="M') and 'marker-end' in ln):
+    cut = []
+    for p in doc.arrows():
+        pts = dom.points(p)
+        if not pts:
             continue
-        pts = _arrow_points(ln)
         ends = {_end_box(pts[0], boxes), _end_box(pts[-1], boxes)}
         if None in ends:
             continue                                     # an arrow that ends on no box is the checker's to report
         if ends <= move_b:
-            out[i] = _shift_path(ln, dx, dy)
-            rigid.append(i)
+            dom.shift(p, dx, dy)                         # it moves whole, with its label
+            lab = doc.label_of(p)
+            if lab is not None:
+                dom.shift(lab, dx, dy)
         elif ends & move_b or any(_meets(sg, r) for sg in _segments(pts) for r in swept):
-            cut.append(i)
-    for rng in labels_of(lines, rigid).values():
-        for j in rng:
-            out[j] = collapse.shift_line(out[j], dx, dy)
-    res = '\n'.join(out)
+            cut.append(p)
     new_rects = [nw for _, nw in changes] + [r for k, r in enumerate(rects) if k not in grow_k | move_k]
     new_boxes = [(r[0] + dx, r[1] + dy, r[2], r[3]) if n in move_b else r for n, r in boxes.items()]
     top = min([r[1] for r in rects] + [r[1] for r in boxes.values()])          # the picture's top and left edges stay where they were
@@ -265,13 +224,13 @@ def grow(text, frame, d, members=(), side='bottom'):
     ox = max(0.0, left - min(r[0] for r in new_rects + new_boxes))
     oy = max(0.0, top - min(r[1] for r in new_rects + new_boxes))
     if ox or oy:
-        res = translate(res, ox, oy)
+        translate(doc, ox, oy)
         changes = [(old, (nw[0] + ox, nw[1] + oy, nw[2], nw[3])) for old, nw in changes]
     lowest = max(r[1] + r[3] for r in new_rects + new_boxes) + oy
     rightest = max(r[0] + r[2] for r in new_rects + new_boxes) + ox
-    res = set_canvas_height(res, lowest + CANVAS_BOTTOM)
-    res = set_canvas_width(res, rightest + CANVAS_BOTTOM)
-    return Push(res, frozenset(move_b), tuple(changes), tuple(cut))
+    set_canvas_height(doc, lowest + CANVAS_BOTTOM)
+    set_canvas_width(doc, rightest + CANVAS_BOTTOM)
+    return Push(frozenset(move_b), tuple(changes), tuple(cut))
 
 
 def _band(r, side, d):
@@ -280,31 +239,17 @@ def _band(r, side, d):
     return {'bottom': (x, y + h, w, d), 'top': (x, y - d, w, d), 'right': (x + w, y, d, h), 'left': (x - d, y, d, h)}[side]
 
 
-def translate(text, dx, dy):
+def translate(doc, dx, dy):
     """Move the whole picture (frames, boxes, pop-ups, arrows, labels; the legend sideways only) by dx, dy and grow the canvas by
     as much: what a push does when it would go past the top or the left edge. The header stays."""
-    lines, box, pop, fr = collapse.parse(text)
-    out = list(lines)
-    rows = {k for f in fr for k in (f['rl'], f['tl'])}
-    rows |= {k for b in box.values() for k in range(b['a'], b['b'] + 1)}
-    rows |= {k for a, z in pop.values() for k in range(a, z + 1)}
-    for j in range(len(lines)):
-        lab = draw.label_at(lines, j)
-        if lab:
-            rows |= set(range(j, j + 1 + lab[4]))
-    for k in rows:
-        out[k] = collapse.shift_line(out[k], dx, dy)
-    for i, ln in enumerate(lines):
-        if ln.startswith('<path d="M') and 'marker-end' in ln:
-            out[i] = _shift_path(ln, dx, dy)
-    a = next((i for i, l in enumerate(out) if l == '<!--legend-->'), None)
-    if a is not None and dx:
-        for i in range(a + 1, out.index('<!--/legend-->')):
-            out[i] = collapse.shift_line(out[i], dx, 0)
-    m = re.search(r'<svg[^>]*width="(\d+)" height="(\d+)"', text)
-    res = '\n'.join(out)
-    res = set_canvas_height(res, int(m.group(2)) + dy) if dy else res
-    return set_canvas_width(res, int(m.group(1)) + dx) if dx else res
+    for layer in (doc.frames_g, doc.arrows_g, doc.labels_g):
+        dom.shift(layer, dx, dy)
+    for el in list(doc.boxes().values()) + list(doc.pops().values()):
+        dom.shift(el, dx, dy)
+    if doc.legend_g is not None and dx:
+        dom.shift(doc.legend_g, dx, 0)
+    w, h = doc.size()
+    doc.set_size(w + dx if dx else None, h + dy if dy else None)
 
 
 PROFILES = ('linear', 'graded', 'edge')
@@ -331,7 +276,7 @@ STATS = {'inflate': 0, 'inflate_secs': 0.0}             # inflate() calls and th
 JOG_ROOM = (26, 14)      # px a corridor step keeps from a box (route.BOXM) and from a parallel arrow (route.HARD_V)
 
 
-def inflate(text, frame, grow_by, profile='linear'):
+def inflate(doc, frame, grow_by, profile='linear'):
     """Inflate a frame: frames.inflate, one transformation that grows the area a frame offers and routes nothing.
 
     grow_by {side: px} for any of left, right, top, bottom: one side, two, or all four (a balloon). The frame grows by those
@@ -351,34 +296,35 @@ def inflate(text, frame, grow_by, profile='linear'):
 
     Invariants: inside the frame the map is continuous and strictly increasing per axis, with a stretch of 1 or more, so every
     horizontal stretch stays horizontal and every vertical one vertical, the same pairs of stretches cross, and no gap shrinks;
-    outside, each part is translated as a whole; no box changes size. Jump arcs are dropped (hops.py redraws them). Push.frames:
-    (old, new) of every frame that grew or moved; Push.moved: the boxes that moved; STATS['jogs']: the arrows of this call that got
-    a corridor step. A frame inside the inflated one follows the map. Takes milliseconds."""
+    outside, each part is translated as a whole; no box changes size. Jump arcs are dropped (hops.py redraws them). Changes doc.
+    Push.frames: (old, new) of every frame that grew or moved; Push.moved: the boxes that moved; STATS['jogs']: the arrows of this
+    call that got a corridor step. A frame inside the inflated one follows the map. Takes milliseconds."""
     t0 = time.perf_counter()
-    lines, box, pop, fr = collapse.parse(text)
-    rects = [_rect(f) for f in fr]
+    fr = doc.frames()
+    rects = [dom.frame_rect(f) for f in fr]
     k0 = next(k for k, r in enumerate(rects) if all(abs(a - b) < .5 for a, b in zip(r, frame)))
-    boxes = {n: _rect(b) for n, b in box.items()}
+    boxes = doc.box_rects()
     inside = {n for n, r in boxes.items() if _holds(frame, r)}
     g = {sd: max(0.0, float(math.ceil(grow_by.get(sd, 0)))) for sd in ('left', 'right', 'top', 'bottom')}
-    arrows = [i for i, ln in enumerate(lines) if ln.startswith('<path d="M') and 'marker-end' in ln]
-    paths = {i: _straight(_arrow_points(lines[i])) for i in arrows}
-    labels = labels_of(lines, arrows)
+    plist = doc.arrows()
+    arrows = list(range(len(plist)))                       # arrow i is plist[i]
+    paths = {i: _straight(dom.points(plist[i])) for i in arrows}
+    labs = doc.labels()                                    # label j is labs[j]
+    lab_index = {id(lab): j for j, lab in enumerate(labs)}
+    labels = {i: lab_index[id(lab)] for i in arrows for lab in [doc.label_of(plist[i])] if lab is not None}   # arrow -> label
     in_any = lambda p: any(_holds(r, (p[0], p[1], 0, 0)) for r in rects)
     corridor = {(i, j): (x, y, 0.0, 0.0) for i in arrows for j, (x, y) in enumerate(paths[i]) if not in_any((x, y))}
-    centres = {}                                           # label line -> its centre; one in a corridor moves like a corridor point
-    for j in range(len(lines)):
-        lab = draw.label_at(lines, j)
-        if lab:
-            centres[j] = (lab[0] + lab[2] / 2, lab[1] + lab[3] / 2)
-            if not in_any(centres[j]):
-                corridor[('label', j)] = centres[j] + (0.0, 0.0)
+    centres = {}                                           # label -> its centre; one in a corridor moves like a corridor point
+    for j, lab in enumerate(labs):
+        centres[j] = dom.label_centre(lab)
+        if not in_any(centres[j]):
+            corridor[('label', j)] = centres[j] + (0.0, 0.0)
     # the pushes: one cascade per side that grows; frames, boxes and corridor points as blocks, each moved by that side's amount
     # each block moves only by what its gap does not absorb (cascade_gap), and a corridor stretch across the push moves whole
     disp_f, disp_b, disp_p = {}, {}, {}
     grown = set()
-    lab_rect = {j: draw.label_at(lines, j)[:4] for j in centres}
-    owner0 = {j: i for i, rng in labels.items() for j in rng}
+    lab_rect = {j: dom.label_rect(labs[j]) for j in centres}
+    owner0 = {j: i for i, j in labels.items()}
     add = lambda dic, key, a, way: dic.__setitem__(key, (dic.get(key, (0, 0))[0] + a * way[0], dic.get(key, (0, 0))[1] + a * way[1]))
     for side, d in g.items():
         if d <= 0:
@@ -425,7 +371,6 @@ def inflate(text, frame, grow_by, profile='linear'):
             if anc in disp_f:
                 dxy = disp_f[anc]
         return x + dxy[0], y + dxy[1]
-    out = list(lines)
     news = {}
     for n, r in boxes.items():
         if n in inside:
@@ -447,23 +392,18 @@ def inflate(text, frame, grow_by, profile='linear'):
     for n, r in boxes.items():
         ddx, ddy = news[n][0] - r[0], news[n][1] - r[1]
         if ddx or ddy:
-            b = box[n]
-            for a, z in [(b['a'], b['b'])] + ([pop[n]] if n in pop else []):
-                for i in range(a, z + 1):
-                    out[i] = collapse.shift_line(out[i], ddx, ddy)
+            doc.move_box(n, ddx, ddy)
     changes = []
     for kk, f in enumerate(fr):
         old, new = rects[kk], new_rects[kk]
         if new != old:
-            out[f['rl']] = _set_rect(out[f['rl']], new)
-            out[f['tl']] = collapse.shift_line(out[f['tl']], new[0] - old[0], new[1] - old[1])
+            dom.set_frame_rect(f, new)
             changes.append((old, new))
     cut, jogged = [], []
-    drawn_v = []                                           # vertical stretches already placed, for the step's room test
     new_paths = {}
     for i in arrows:
         pts = paths[i]
-        ends = [_end_box(pts[0], boxes), _end_box(pts[-1], boxes)]
+        ends = [_end_box(pts[0], boxes), _end_box(pts[-1], boxes)] if pts else [None, None]
         moved = [where(x, y, (i, j)) for j, (x, y) in enumerate(pts)]
         if None not in ends:
             moved = _snap(moved, [boxes[e] for e in ends], [news[e] for e in ends], pts, strict=False)
@@ -476,33 +416,29 @@ def inflate(text, frame, grow_by, profile='linear'):
         if len(res) > len(new_paths[i]):
             jogged.append(i)
         new_paths[i] = res
-        d = lines[i].split('"')[1]
-        out[i] = lines[i].replace('d="%s"' % d, 'd="M%s"' % ' L'.join('%s,%s' % (collapse.fmt(x), collapse.fmt(y)) for x, y in res), 1)
-    del drawn_v
-    left_alone = {j for i in cut for j in labels.get(i, ())}   # a cut arrow keeps its path and its label for take_out
-    owner = {j: i for i, rng in labels.items() for j in rng}
+        dom.set_points(plist[i], res)
+    left_alone = {labels[i] for i in cut if i in labels}  # a cut arrow keeps its path and its label for take_out
+    owner = {j: i for i, j in labels.items()}
     for j, (cx, cy) in centres.items():                    # every other label: its centre goes where its point goes
-        lab = draw.label_at(lines, j)
-        if lab and j not in left_alone:
+        if j not in left_alone:
             nx, ny = where(cx, cy, ('label', j))
             if owner.get(j) in jogged:                     # its stretch took a step: onto the nearest point of the new path
                 nx, ny = _nearest(new_paths[owner[j]], nx, ny)
-            for kk in range(j, j + 1 + lab[4]):
-                out[kk] = collapse.shift_line(out[kk], nx - cx, ny - cy)
-    res = '\n'.join(out)
+            dom.shift(labs[j], nx - cx, ny - cy)
     lowest = max(r[1] + r[3] for r in new_rects + list(news.values()))
     rightest = max(r[0] + r[2] for r in new_rects + list(news.values()))
-    leg = re.search(r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" rx="14" fill="#fbfaf6"', res)
-    if leg and float(leg.group(1)) < rightest + 25 and float(leg.group(2)) < 400:
-        res = _shift_legend(res, rightest + 25 - float(leg.group(1)))
-        rightest = max(rightest, rightest + 25 + float(leg.group(3)))
+    leg = doc.legend_rect()
+    if leg and leg[0] < rightest + 25 and leg[1] < 400:
+        _shift_legend(doc, rightest + 25 - leg[0])
+        rightest = max(rightest, rightest + 25 + leg[2])
     if ox:
-        res = _shift_legend(res, ox)
-    res = set_canvas_width(set_canvas_height(res, lowest + CANVAS_BOTTOM), rightest + CANVAS_BOTTOM)
+        _shift_legend(doc, ox)
+    set_canvas_height(doc, lowest + CANVAS_BOTTOM)
+    set_canvas_width(doc, rightest + CANVAS_BOTTOM)
     STATS['inflate'] += 1
     STATS['inflate_secs'] += time.perf_counter() - t0
     STATS['jogs'] = len(jogged)
-    return Push(res, frozenset(n for n in boxes if news[n] != boxes[n]), tuple(changes), tuple(cut))
+    return Push(frozenset(n for n in boxes if news[n] != boxes[n]), tuple(changes), tuple(plist[i] for i in cut))
 
 
 def _corridor_groups(paths, corridor, centres, lab_rect, owner, across_y):
@@ -553,14 +489,9 @@ def _corridor_groups(paths, corridor, centres, lab_rect, owner, across_y):
     return out
 
 
-def _shift_legend(text, dx):
-    lines = text.split('\n')
-    a = next((i for i, l in enumerate(lines) if l == '<!--legend-->'), None)
-    if a is None:
-        return text
-    for i in range(a + 1, lines.index('<!--/legend-->')):
-        lines[i] = collapse.shift_line(lines[i], dx, 0)
-    return '\n'.join(lines)
+def _shift_legend(doc, dx):
+    if doc.legend_g is not None:
+        dom.shift(doc.legend_g, dx, 0)
 
 
 END_CLEAR = 30           # px: no crossing this close to the end of a stretch (route.END_CLEAR), so hops.py can mark it
@@ -736,42 +667,32 @@ def _snap(pts, olds, news, orig, strict=True):
     return [tuple(p) for p in pts] if ok or not strict else None
 
 
-def set_canvas_height(text, need):
+def set_canvas_height(doc, need):
     """Make the canvas (the root size, its viewBox and the page rectangle) at least `need` px tall; never shorter."""
-    m = re.search(r'<svg[^>]*width="(\d+)" height="(\d+)" viewBox="0 0 (\d+) (\d+)"', text)
-    if not m or int(need) <= int(m.group(2)):
-        return text
-    H = int(need) + (1 if need > int(need) else 0)
-    text = text.replace('height="%s" viewBox="0 0 %s %s"' % (m.group(2), m.group(3), m.group(4)),
-                        'height="%d" viewBox="0 0 %s %d"' % (H, m.group(3), H), 1)
-    return re.sub(r'(<rect x="0" y="0" width="[\d.]+" height=")%s(" fill="#[0-9a-f]{6}"/>)' % m.group(2),
-                  lambda q: q.group(1) + str(H) + q.group(2), text, count=1)
+    w, h = doc.size()
+    if int(need) <= int(h):
+        return
+    doc.set_size(None, int(need) + (1 if need > int(need) else 0))
 
 
-def by_name(text, name):
+def by_name(doc, name):
     """The rectangle of the frame whose title is `name` now (a frame keeps its title when inflate or grow move it), or None."""
-    import svgmeta
-    lines, _, _, fr = collapse.parse(text)
-    return next((_rect(f) for f in fr if svgmeta.frame_name(lines[f['tl']]) == name), None)
+    f = doc.frame_named(name)
+    return dom.frame_rect(f) if f is not None else None
 
 
-def name_of(text, rect):
+def name_of(doc, rect):
     """The title of the frame at `rect`, or None."""
-    import svgmeta
-    lines, _, _, fr = collapse.parse(text)
-    return next((svgmeta.frame_name(lines[f['tl']]) for f in fr if all(abs(a - b) < .5 for a, b in zip(_rect(f), rect))), None)
+    f = doc.frame_at(rect)
+    return dom.frame_name(f) if f is not None else None
 
 
-def set_canvas_width(text, need):
+def set_canvas_width(doc, need):
     """Make the canvas at least `need` px wide; never narrower."""
-    m = re.search(r'<svg[^>]*width="(\d+)" height="(\d+)" viewBox="0 0 (\d+) (\d+)"', text)
-    if not m or int(need) <= int(m.group(1)):
-        return text
-    W = int(need) + (1 if need > int(need) else 0)
-    text = text.replace('width="%s" height="%s" viewBox="0 0 %s %s"' % m.groups(), 'width="%d" height="%s" viewBox="0 0 %d %s"'
-                        % (W, m.group(2), W, m.group(4)), 1)
-    return re.sub(r'(<rect x="0" y="0" width=")%s(" height="[\d.]+" fill="#[0-9a-f]{6}"/>)' % m.group(1),
-                  lambda q: q.group(1) + str(W) + q.group(2), text, count=1)
+    w, h = doc.size()
+    if int(need) <= int(w):
+        return
+    doc.set_size(int(need) + (1 if need > int(need) else 0), None)
 
 
 def selftest():

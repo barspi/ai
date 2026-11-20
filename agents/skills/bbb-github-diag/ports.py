@@ -25,7 +25,7 @@ import math, os, re, sys, tempfile
 from typing import NamedTuple
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import draw, hops, model, move, route, straighten, svgmeta
+import dom, draw, hops, model, route, svgmeta
 
 SLOT_GAP = 25       # two slots of one side at least this far apart: route.HARD_H (22) on the 5px grid
 
@@ -35,7 +35,7 @@ class Drawn(NamedTuple):
     a: int
     b: int
     kind: str
-    line: int         # its line in the text
+    line: int         # its place in the arrows layer (doc.arrows())
     pinned: bool
 
 
@@ -77,11 +77,11 @@ def facing_point(r, toward, side):
     return (x1 + x2) / 2, (y1 + y2) / 2
 
 
-def drawn(text):
-    """Every drawn arrow whose two boxes are drawn."""
-    sc, info = model.read(text)
-    return [Drawn(at[0], at[1], at[2], i, svgmeta.is_pinned(ln)) for i, ln in enumerate(info['lines'])
-            for at in [svgmeta.is_arrow(ln) and svgmeta.arrow_of(ln)] if at and at[0] in sc.boxes and at[1] in sc.boxes]
+def drawn(doc):
+    """Every drawn arrow whose two boxes are drawn; `line` is its place in the arrows layer (doc.arrows())."""
+    sc, _ = model.read(doc)
+    return [Drawn(at[0], at[1], at[2], i, svgmeta.is_pinned(p)) for i, p in enumerate(doc.arrows())
+            for at in [dom.key(p)] if at and at[0] in sc.boxes and at[1] in sc.boxes]
 
 
 def plan(sc, arrows):
@@ -125,12 +125,12 @@ def route_all(text, arrows):
     return _write(lines, arrows, taken, paths, sc), count
 
 
-def ends(text):
+def ends(doc):
     """Both ends of every drawn arrow whose ends touch a side of their boxes."""
-    sc, info = model.read(text)
+    sc, _ = model.read(doc)
     out = []
-    for d in drawn(text):
-        pts = model.arrow_points(info['lines'][d.line])
+    for d in drawn(doc):
+        pts = sc.arrows[d.line]
         tail, tip = model._side(pts[0], sc.boxes[d.a]), model._side(pts[-1], sc.boxes[d.b])
         if tail and tip:
             ra, rb = sc.boxes[d.a], sc.boxes[d.b]
@@ -138,10 +138,10 @@ def ends(text):
     return out
 
 
-def groups(text):
+def groups(doc):
     """{(box, side): [End, ...]} of every side that two or more arrows use, going out or coming in."""
     out = {}
-    for e in ends(text):
+    for e in ends(doc):
         out.setdefault((e.box, e.side), []).append(e)
     return {k: g for k, g in out.items() if len(g) > 1}
 
@@ -151,11 +151,11 @@ def far_key(e):
     return (along(e.far, e.side), along(e.far, 'T' if e.side in 'RL' else 'R'))
 
 
-def crossing_pairs(text):
+def crossing_pairs(doc):
     """[(End, End)]: two arrows of one side whose paths cross each other."""
-    lines = text.split('\n')
-    segs = lambda e: route.segments(route.straight([tuple(p) for p in model.arrow_points(lines[e.arrow.line])]))
-    return [(e, f) for g in groups(text).values() for k, e in enumerate(g) for f in g[k + 1:]
+    paths = doc.arrows()
+    segs = lambda e: route.segments(route.straight([tuple(p) for p in dom.points(paths[e.arrow.line])]))
+    return [(e, f) for g in groups(doc).values() for k, e in enumerate(g) for f in g[k + 1:]
             if e.arrow != f.arrow and route._crossings(segs(e), segs(f))]
 
 

@@ -11,7 +11,10 @@ usage: new_revision.py old.svg new.svg [--keep-new]
   revision stay marked, and the boxes added now get theirs too.
 - Afterwards: `refresh_meta.py ... --apply` for the state changes, then `check_diag.py new.svg old.svg`.
 """
-import os, re, sys
+import os, sys, tempfile
+sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import dom
 
 
 def main():
@@ -21,32 +24,36 @@ def main():
     old, new = args
     if os.path.exists(new):
         sys.exit('%s exists: a revision is never overwritten here' % new)
-    out, log = make(open(old, encoding='utf-8').read(), '--keep-new' in sys.argv)
+    doc = dom.load(old)
+    log = make(doc, '--keep-new' in sys.argv)
     print('%s -> %s: %s' % (old, new, log[0]))
     for ln in log[1:]:
         print(ln)
-    open(new, 'w', encoding='utf-8').write(out)
+    doc.write(new)
     print('next: refresh_meta.py ... --apply, then check_diag.py %s %s' % (new, old))
 
 
-PILL = re.compile(r'\n?<g transform="rotate\(-45 [\d.]+ [\d.]+\)">\s*<rect [^>]*fill="#ff2a2a"[^>]*/>\s*<text class="pill"[^>]*>new</text>\s*</g>')
+def new_pills(el):
+    """The `new` pills inside a box or pop-up: a <g transform="rotate(-45 ...)"> with a red rect and the text `new`."""
+    return [g for g in el if dom.tag(g) == 'g' and (g.get('transform') or '').startswith('rotate(-45 ')
+            and any(dom.tag(t) == 'text' and t.text == 'new' for t in g)]
 
 
-def make(s, keep_new=False):
-    """The new revision of the diagram text s, in memory (lineage.py calls it): the `new` pills dropped (kept with keep_new), the page
-    scripts and the header as the skill has them now. Returns (text, log lines)."""
-    # a `new` pill: <g transform="rotate(-45 cx cy)"> rect + text "new" </g>, inside a box group
+def make(doc, keep_new=False):
+    """The new revision of the diagram, in memory (lineage.py calls it): the `new` pills dropped (kept with keep_new), the page
+    scripts and the header as the skill has them now. Changes doc; returns log lines."""
+    groups = list(doc.boxes().values()) + list(doc.pops().values())
+    pills = [(g, p) for g in groups for p in new_pills(g)]
     if keep_new:
-        out, log = s, ['the %d new pills of the old file are kept' % len(PILL.findall(s))]
+        log = ['the %d new pills of the old file are kept' % len(pills)]
     else:
-        out, n = PILL.subn('', s)
-        log = ['%d new pills dropped' % n]
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        for g, p in pills:
+            g.remove(p)
+        log = ['%d new pills dropped' % len(pills)]
     import refresh_scripts                                    # the find box and click highlight as the skill has them now
-    out = refresh_scripts.refresh(out)
+    refresh_scripts.refresh(doc)
     import draw                                               # no lines on which way arrows run (header, legend)
-    out, tidy = draw.set_header(out, None)
-    return out, log + list(tidy)
+    return log + list(draw.set_header(doc, None))
 
 
 if __name__ == '__main__':

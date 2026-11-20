@@ -6,8 +6,8 @@ request, a pull request that closes an issue. When the other end is also a box, 
 refresh_meta.py --apply draws each missing one (through add_nodes.py: routed in the picture as it is, its label placed, jump arcs
 redone) and reports the rest.
 
-As a module:  relate.missing(svg_text, live, nums, texts, repo) -> (arrows [(from, to, kind)], report lines)
-              relate.dropped(svg_text, old, live, nums, texts, repo) -> arrows to take out
+As a module:  relate.missing(doc, live, nums, texts, repo) -> (arrows [(from, to, kind)], report lines)     (doc: dom.Doc)
+              relate.dropped(doc, old, live, nums, texts, repo) -> arrows to take out
   Besides GitHub's own links, the text of each box in nums (body and last comments) is read with the phrase rules of rules.py
   ("Blocked by #N", "Closes #N", "Follow-up to #N", ...; a negated phrase does not count): those relations are drawn too, except the
   weak words (related, references, mentioned), which are reported. A native link a box had at the last refresh and no longer has
@@ -20,10 +20,10 @@ As a module:  relate.missing(svg_text, live, nums, texts, repo) -> (arrows [(fro
   - otherwise: returned, to be drawn.
 As a command:  relate.py IN.svg [N ...]   prints what --apply would draw, from the records the file keeps (no network); no N: all boxes.
 """
-import html, json, os, re, sys, tempfile
+import json, os, re, sys, tempfile
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import svgmeta
+import dom, svgmeta
 
 
 def native(n, rec):
@@ -58,17 +58,13 @@ def from_text(texts, nums, boxes, kinds, repo):
     return rules.strongest(found)
 
 
-def dropped(text, old, live, nums, texts, repo):
+def dropped(doc, old, live, nums, texts, repo):
     """Native relations a box in nums had at the last refresh (old records) and has no more on GitHub, still drawn with that word, and
     not stated in its text either: [(from, to, kind)] to take out ("unblocked", a sub-issue moved, a closing link removed)."""
-    boxes = set(int(x) for x in re.findall(r'<g id="n(\d+)"', text))
+    boxes = set(doc.boxes())
     kinds = {n: (live.get(n) or {}).get('kind') for n in boxes}
     said = {(f, t, k) for k, f, t, *_ in from_text(texts, nums, boxes, kinds, repo)} if texts else set()
-    drawn = set()
-    for ln in text.split('\n'):
-        at = svgmeta.is_arrow(ln) and svgmeta.arrow_of(ln)
-        if at:
-            drawn.add(at)
+    drawn = {dom.key(p) for p in doc.arrows() if dom.key(p)}
     out = []
     for n in nums:
         if n not in old or n not in live or live[n].get('missing'):
@@ -80,16 +76,16 @@ def dropped(text, old, live, nums, texts, repo):
     return out
 
 
-def missing(text, live, nums, texts=None, repo=None):
+def missing(doc, live, nums, texts=None, repo=None):
     """See the module text. texts (with repo): {n: [body, comment, ...]} of the boxes in nums; relations their text states are drawn
     too (the phrase rules of rules.py), except the weak words (related, references, mentioned), which are only reported."""
-    boxes = set(int(x) for x in re.findall(r'<g id="n(\d+)"', text))
+    boxes = set(doc.boxes())
     drawn = {}
-    for ln in text.split('\n'):
-        at = svgmeta.is_arrow(ln) and svgmeta.arrow_of(ln)
+    for p in doc.arrows():
+        at = dom.key(p)
         if at:
             drawn.setdefault(frozenset(at[:2]), set()).add(at[2])
-    meta = svgmeta.read(text) or {}
+    meta = svgmeta.read(doc) or {}
     skip = {(e['from'], e['to']) for e in meta.get('nopath', []) if isinstance(e, dict)}
     want, report, seen = [], [], set()
     rels = [(a, b, k) for n in nums if n in live and not live[n].get('missing') for a, b, k in native(n, live[n])]
@@ -127,14 +123,14 @@ def missing(text, live, nums, texts=None, repo=None):
     return want, report
 
 
-def records(text):
-    return {int(m.group(1)): json.loads(html.unescape(m.group(2))) for m in re.finditer(r'<g id="n(\d+)"[^>]*data-github="([^"]*)"', text)}
+def records(doc):
+    return {n: r['github'] for n, r in svgmeta.boxes(doc).items() if r.get('github')}
 
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
         sys.exit(__doc__)
-    t = open(sys.argv[1], encoding='utf-8').read()
+    t = dom.load(sys.argv[1])
     live = records(t)
     nums = [int(x.lstrip('#')) for x in sys.argv[2:]] or sorted(live)
     want, report = missing(t, live, nums)

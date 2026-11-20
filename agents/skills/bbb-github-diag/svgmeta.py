@@ -37,112 +37,88 @@ usage:
   svgmeta.py migrate IN.svg OUT.svg [--repo R] [--roots N,N] [--snapshot snap.json] [--notes NOTES.md]
                                                           bring a file drawn before this module up to date (see migrate())
 The commands that change a file edit IN.svg in place, like refresh_meta.py --apply.
+Every function takes the document in memory (dom.Doc) and reads or sets attributes and the metadata element's text.
 """
-import datetime, html, json, os, re, sys, tempfile
+import datetime, json, os, sys, tempfile
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import dom
 
 FORMAT = 1
-BOX_OPEN = r'<g id="n(\d+)"((?: data-[\w-]+="[^"]*")*)>'      # a box group's opening tag, with or without its attributes
-BOX_RE = re.compile(BOX_OPEN)
-META_RE = re.compile(r'<metadata id="diagram">(.*?)</metadata>', re.S)
-ATTR_RE = re.compile(r' (data-[\w-]+)="([^"]*)"')
 KEYS = ('format', 'repo', 'roots', 'lastRun', 'ignored', 'nopath', 'decisions', 'notes', 'accepted', 'closed')
-
-
-def esc(s):
-    return str(s).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
 
 
 def dumps(v):
     return json.dumps(v, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
 
-def box_tag(num):
-    """A regex for the opening tag of box `num`, with or without attributes."""
-    return r'<g id="n%s"(?: data-[\w-]+="[^"]*")*>' % num
-
-
 # ---------------------------------------------------------------- boxes
 
-def box_open(num, frame=None, github=None):
-    """The opening tag of a box group (draw.box writes it)."""
-    a = ''
+def box_attrs(num, frame=None, github=None):
+    """The attributes of a new box group (draw.box)."""
+    a = {'id': 'n%s' % num}
     if frame:
-        a += ' data-frame="%s"' % esc(frame)
+        a['data-frame'] = frame
     if github:
-        a += ' data-github="%s"' % esc(dumps(github))
-    return '<g id="n%s"%s>' % (num, a)
+        a['data-github'] = dumps(github)
+    return a
 
 
-def attrs(fragment):
-    return {k: html.unescape(v) for k, v in ATTR_RE.findall(fragment)}
-
-
-def boxes(text):
+def boxes(doc):
     """num -> {'frame': name or None, 'github': record or None}."""
     out = {}
-    for m in BOX_RE.finditer(text):
-        a = attrs(m.group(2))
-        gh = a.get('data-github')
-        out[int(m.group(1))] = {'frame': a.get('data-frame'), 'github': json.loads(gh) if gh else None}
+    for n, b in doc.boxes().items():
+        gh = b.get('data-github')
+        out[n] = {'frame': b.get('data-frame'), 'github': json.loads(gh) if gh else None}
     return out
 
 
 _KEEP = object()
 
 
-def set_box(text, num, frame=_KEEP, github=_KEEP):
-    """Set or remove (None) the attributes of box `num`; others stay. Returns the text."""
-    m = re.search(r'<g id="n%d"((?: data-[\w-]+="[^"]*")*)>' % num, text)
-    if not m:
+def set_box(doc, num, frame=_KEEP, github=_KEEP):
+    """Set or remove (None) the frame and record attributes of box `num`; others stay."""
+    b = doc.box(num)
+    if b is None:
         raise KeyError('no box #%d' % num)
-    a = attrs(m.group(1))
-    old_f, old_g = a.pop('data-frame', None), a.pop('data-github', None)
-    f = old_f if frame is _KEEP else frame
-    g = old_g if github is _KEEP else (dumps(github) if github else None)
-    tag = '<g id="n%d"' % num
-    if f:
-        tag += ' data-frame="%s"' % esc(f)
-    if g:
-        tag += ' data-github="%s"' % esc(g)
-    tag += ''.join(' %s="%s"' % (k, esc(v)) for k, v in a.items()) + '>'
-    return text[:m.start()] + tag + text[m.end():]
+    for k, v in (('data-frame', frame), ('data-github', github)):
+        if v is _KEEP:
+            continue
+        if v:
+            b.set(k, v if k == 'data-frame' else dumps(v))
+        elif k in b.attrib:
+            del b.attrib[k]
 
 
 # ---------------------------------------------------------------- arrows
 
 def arrow_attrs(a, b, kind):
-    return ' data-from="%s" data-to="%s" data-kind="%s"' % (a, b, esc(kind))
+    return {'data-from': str(a), 'data-to': str(b), 'data-kind': kind}
 
 
-def arrow_of(line):
-    """(from, to, kind) of an arrow path line, or None when it has no attributes."""
-    a = attrs(line)
-    if 'data-from' in a and 'data-to' in a and 'data-kind' in a:
-        return int(a['data-from']), int(a['data-to']), a['data-kind']
-    return None
+def arrow_of(p):
+    """(from, to, kind) of an arrow path element, or None when it has no attributes."""
+    return dom.key(p)
 
 
-def set_arrow(line, a, b, kind):
-    line = re.sub(r' data-(?:from|to|kind)="[^"]*"', '', line)
-    return line.replace('/>', arrow_attrs(a, b, kind) + '/>', 1) if line.endswith('/>') else line
+def set_arrow(p, a, b, kind):
+    for k, v in arrow_attrs(a, b, kind).items():
+        p.set(k, v)
+    p.set('id', dom.arrow_id(a, b, kind))
 
 
-def is_arrow(line):
-    return line.startswith('<path d="M') and 'marker-end' in line
-
-
-def is_pinned(line):
+def is_pinned(p):
     """An arrow whose route the user chose (`data-pinned="1"`): reroute.py --improve leaves it alone."""
-    return ' data-pinned="1"' in line
+    return p.get('data-pinned') == '1'
 
 
-def pin(line, on=True):
-    """The arrow line with data-pinned set (on) or removed."""
-    line = line.replace(' data-pinned="1"', '')                # at the end of the tag: every script finds arrows by '<path d="M'
-    return line[:-2] + ' data-pinned="1"/>' if on and line.endswith('/>') else line
+def pin(p, on=True):
+    """Set (on) or remove data-pinned on an arrow path element."""
+    if on:
+        p.set('data-pinned', '1')
+    elif 'data-pinned' in p.attrib:
+        del p.attrib['data-pinned']
 
 
 # ---------------------------------------------------------------- the diagram block
@@ -152,30 +128,29 @@ def new_meta(repo='', roots=()):
             'decisions': [], 'notes': '', 'accepted': [], 'closed': []}
 
 
-def read(text):
+def read(doc):
     """The block as a dict (every key present), or None when the file has none (drawn before this module)."""
-    m = META_RE.search(text)
-    if not m:
+    el = doc.meta_el()
+    if el is None:
         return None
-    raw = json.loads(html.unescape(m.group(1)))
     meta = new_meta()
-    meta.update(raw)
+    meta.update(json.loads(el.text or '{}'))
     meta['ignored'] = [x if isinstance(x, dict) else {'num': int(x), 'reason': ''} for x in meta['ignored']]
     return meta
 
 
-def write(text, meta):
-    """Put the block in the file: in place of the old one, else after <desc>, else after <title>, else after the <svg> tag."""
+def write(doc, meta):
+    """Put the block in the document: the text of <metadata id="diagram">, made after <desc> (else after <title>) when absent."""
     data = {k: meta[k] for k in KEYS if k in meta}
     data.update({k: v for k, v in meta.items() if k not in KEYS})
-    block = '<metadata id="diagram">%s</metadata>' % json.dumps(data, sort_keys=True, ensure_ascii=False).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-    if META_RE.search(text):
-        return META_RE.sub(lambda _: block, text, count=1)
-    for pat in (r'</desc>', r'</title>', r'<svg [^>]*>'):
-        m = re.search(pat, text)
-        if m:
-            return text[:m.end()] + '\n' + block + text[m.end():]
-    raise ValueError('no <svg> tag')
+    el = doc.meta_el()
+    if el is None:
+        el = dom.E('metadata', {'id': 'diagram'})
+        kids = list(doc.root)
+        at = next((i + 1 for i, c in enumerate(kids) if dom.tag(c) == 'desc'),
+                  next((i + 1 for i, c in enumerate(kids) if dom.tag(c) == 'title'), 0))
+        doc.root.insert(at, el)
+    el.text = json.dumps(data, sort_keys=True, ensure_ascii=False)
 
 
 def ignored_nums(meta):
@@ -188,48 +163,33 @@ def add_nopath(meta, a, b, kind, reason):
 
 # ---------------------------------------------------------------- what the drawing shows (used by migrate and the checks)
 
-def frame_name(line):
-    """The visible title of a frame's `<text class="ftl">` line (a tooltip inside it is not part of the name)."""
-    line = re.sub(r'<title>.*?</title>', '', line, flags=re.S)
-    return html.unescape(re.sub(r'<[^>]+>', '', line)).strip()
-
-
-def drawn_frames(text):
+def drawn_frames(doc):
     """num -> the name of the smallest frame that contains the box, for every box inside one."""
-    import collapse
-    lines, box, _, frames = collapse.parse(text)
+    frames = [(dom.frame_rect(f), dom.frame_name(f)) for f in doc.frames()]
     out = {}
-    for n, b in box.items():
-        inside = [f for f in frames if f['x'] <= b['x'] and b['x'] + b['w'] <= f['x'] + f['w'] and f['y'] <= b['y'] and b['y'] + b['h'] <= f['y'] + f['h']]
+    for n, (x, y, w, h) in doc.box_rects().items():
+        inside = [(r, nm) for r, nm in frames if r[0] <= x and x + w <= r[0] + r[2] and r[1] <= y and y + h <= r[1] + r[3]]
         if inside:
-            out[n] = frame_name(lines[min(inside, key=lambda f: f['w'] * f['h'])['tl']])
+            out[n] = min(inside, key=lambda f: f[0][2] * f[0][3])[1]
     return out
 
 
-def drawn_arrows(text):
-    """One entry per arrow path: (line index, tail box, tip box, label word or None, marker id). A box end is None when the end touches
-    no box. Geometry only; the attributes are not read."""
+def drawn_arrows(doc):
+    """One entry per arrow path: (path element, tail box, tip box, label word or None, marker id). A box end is None when the end
+    touches no box. Geometry only (and the label that sits on it); the data attributes are not read."""
     import draw, model, route
-    sc, info = model.read(text)
-    lines = info['lines']
-    labels = []
-    for i in range(len(lines)):
-        lab = draw.label_at(lines, i)
-        if lab:
-            labels.append((lab[0] + lab[2] / 2, lab[1] + lab[3] / 2, lab[5]))
+    sc, _ = model.read(doc)
+    labels = [dom.label_centre(lab) + (dom.label_word(lab),) for lab in doc.labels()]
     out = []
-    for i, ln in enumerate(lines):
-        if not is_arrow(ln):
-            continue
-        pts = model.arrow_points(ln)
-        ends = [next((n for n, r in sc.boxes.items() if model._side(p, r)), None) for p in (pts[0], pts[-1])]
+    for p, pts in zip(doc.arrows(), sc.arrows):
+        ends = [next((n for n, r in sc.boxes.items() if model._side(q, r)), None) for q in (pts[0], pts[-1])] if pts else [None, None]
         word = None
         for cx, cy, wd in labels:
             if wd in draw.EDGE and any((o == 'h' and abs(c - cy) < 1 and lo - 1 <= cx <= hi + 1) or (o == 'v' and abs(c - cx) < 1 and lo - 1 <= cy <= hi + 1)
                                        for o, c, lo, hi in route.segments(pts)):
                 word = wd
-        mk = re.search(r'marker-end="url\(#([\w-]+)\)"', ln)
-        out.append((i, ends[0], ends[1], word, mk.group(1) if mk else None))
+        mk = (p.get('marker-end') or '')[len('url(#'):-1] or None
+        out.append((p, ends[0], ends[1], word, mk))
     return out
 
 
@@ -240,9 +200,9 @@ def kinds_of_marker(marker):
 
 # ---------------------------------------------------------------- checks
 
-def problems(text):
+def problems(doc):
     """[(level, message)], level 'error' or 'warn'. A file with no block is an old file: one warning, nothing else is checked."""
-    meta = read(text)
+    meta = read(doc)
     if meta is None:
         return [('warn', 'no <metadata id="diagram">: a file drawn before svgmeta.py; run svgmeta.py migrate on the next revision')]
     out = []
@@ -250,8 +210,8 @@ def problems(text):
         out.append(('error', 'metadata format %r, this skill reads %d' % (meta.get('format'), FORMAT)))
     if not meta.get('repo'):
         out.append(('error', 'metadata has no "repo"'))
-    bx = boxes(text)
-    geo = drawn_frames(text)
+    bx = boxes(doc)
+    geo = drawn_frames(doc)
     for n in sorted(bx):
         want, got = bx[n]['frame'], geo.get(n)
         if want != got:
@@ -260,12 +220,11 @@ def problems(text):
     if no_gh:
         out.append(('warn', '%d boxes have no data-github yet (run refresh_meta.py): %s' % (len(no_gh), ' '.join('#%d' % n for n in no_gh[:12]) + (' ...' if len(no_gh) > 12 else ''))))
     import draw
-    lines = text.split('\n')
     pairs = set()
-    for i, a, b, word, marker in drawn_arrows(text):
-        at = arrow_of(lines[i])
+    for k, (p, a, b, word, marker) in enumerate(drawn_arrows(doc)):
+        at = arrow_of(p)
         if at is None:
-            out.append(('error', 'arrow #%s -> #%s (line %d) has no data-from/data-to/data-kind' % (a, b, i + 1)))
+            out.append(('error', 'arrow #%s -> #%s (arrow %d of the layer) has no data-from/data-to/data-kind' % (a, b, k + 1)))
             continue
         fa, fb, kind = at
         pairs.add((fa, fb))
@@ -290,38 +249,26 @@ def problems(text):
 
 # ---------------------------------------------------------------- drop a drawn arrow
 
-def drop(text, a, b, reason):
-    """Remove the drawn arrow a -> b (its path and the label on it), record it in "nopath" with the reason, and redo the jump arcs
-    (an arc that hopped over it now hops over nothing). Returns the text. The boxes and the other arrows do not move."""
-    import draw, hops, model, route
-    lines = text.split('\n')
-    hit = [i for i, l in enumerate(lines) if is_arrow(l) and (arrow_of(l) or (None, None))[:2] == (a, b)]
+def drop(doc, a, b, reason):
+    """Remove the drawn arrow a -> b (its path and its label), record it in "nopath" with the reason, and redo the jump arcs (an arc
+    that hopped over it now hops over nothing). The boxes and the other arrows do not move."""
+    import hops
+    hit = [p for p in doc.arrows() if (arrow_of(p) or (None, None))[:2] == (a, b)]
     if len(hit) != 1:
         raise KeyError('%d drawn arrows #%d -> #%d with data-from/data-to' % (len(hit), a, b))
-    i = hit[0]
-    kind = arrow_of(lines[i])[2]
-    segs = route.segments(model.arrow_points(lines[i]))
-    gone = [i]
-    for j in range(len(lines)):
-        lab = draw.label_at(lines, j)
-        if lab and lab[5] == kind:
-            cx, cy = lab[0] + lab[2] / 2, lab[1] + lab[3] / 2
-            if any((o == 'h' and abs(c - cy) < 1 and lo - 1 <= cx <= hi + 1) or (o == 'v' and abs(c - cx) < 1 and lo - 1 <= cy <= hi + 1) for o, c, lo, hi in segs):
-                gone += list(range(j, j + 1 + lab[4]))
-                break
-    text = '\n'.join(l for k, l in enumerate(lines) if k not in set(gone))
-    text, _, _ = hops.add_hops(text)
-    meta = read(text)
+    kind = arrow_of(hit[0])[2]
+    doc.remove_arrow(hit[0])
+    hops.add_hops(doc)
+    meta = read(doc)
     if meta is not None:
         add_nopath(meta, a, b, kind, reason)
-        text = write(text, meta)
-    return text
+        write(doc, meta)
 
 
 # ---------------------------------------------------------------- migrate
 
-def migrate(text, repo=None, roots=(), snapshot=None, notes=None):
-    """Bring a file drawn before this module up to date. Returns (text, report lines).
+def migrate(doc, repo=None, roots=(), snapshot=None, notes=None):
+    """Bring a file drawn before this module up to date. Returns report lines.
     - each arrow gets data-from/data-to from its geometry and data-kind from its label; with no label, from its arrowhead, and when that
       arrowhead is shared by several kinds it gets that arrowhead's general word (led to, related) and is listed as AMBIGUOUS: read
       GitHub and fix it with `svgmeta.py kind`;
@@ -331,10 +278,9 @@ def migrate(text, repo=None, roots=(), snapshot=None, notes=None):
     An arrow that touches no box at one end is reported and left without attributes."""
     import model
     rep = []
-    lines = text.split('\n')
-    for i, a, b, word, marker in drawn_arrows(text):
+    for k, (p, a, b, word, marker) in enumerate(drawn_arrows(doc)):
         if a is None or b is None or a == b:
-            rep.append('line %d: an arrow with no box at %s: left as it is' % (i + 1, 'its tail' if a is None else 'its tip'))
+            rep.append('arrow %d of the layer: no box at %s: left as it is' % (k + 1, 'its tail' if a is None else 'its tip'))
             continue
         if word:
             kind = word
@@ -343,14 +289,14 @@ def migrate(text, repo=None, roots=(), snapshot=None, notes=None):
             kind = model.MARKER_KIND.get(marker, 'related')       # the general word of that arrowhead
             if len(ks) > 1:
                 rep.append('AMBIGUOUS #%d -> #%d: no label, arrowhead %s is one of %s; set to %r' % (a, b, marker, ', '.join(ks), kind))
-        lines[i] = set_arrow(lines[i], a, b, kind)
-    text = '\n'.join(lines)
-    for n, f in drawn_frames(text).items():
-        text = set_box(text, n, frame=f)
-    meta = read(text) or new_meta()
+        set_arrow(p, a, b, kind)
+    doc._attach_labels()
+    for n, f in drawn_frames(doc).items():
+        set_box(doc, n, frame=f)
+    meta = read(doc) or new_meta()
     if not meta['repo']:
-        m = re.search(r'Repository: ([^<]+)', text) or re.search(r'github\.com/([^/"]+/[^/"]+)/(?:issues|pull)/', text)
-        meta['repo'] = repo or (m.group(1).strip() if m else '')
+        links = [h for h in doc.links() if h and h.startswith('https://github.com/')]
+        meta['repo'] = repo or ('/'.join(links[0].split('/')[3:5]) if links else '')
     if repo:
         meta['repo'] = repo
     if roots:
@@ -362,16 +308,17 @@ def migrate(text, repo=None, roots=(), snapshot=None, notes=None):
             meta['lastRun'] = sm['lastRun']
         known = ignored_nums(meta)
         meta['ignored'] += [{'num': int(x), 'reason': ''} for x in sm.get('ignored', []) if int(x) not in known]
-        have = boxes(text)
+        have = boxes(doc)
         put = 0
         for k, v in snap.items():
             if k != '_meta' and isinstance(v, dict) and int(k) in have:
-                text = set_box(text, int(k), github=v)
+                set_box(doc, int(k), github=v)
                 put += 1
         rep.append('data-github from the snapshot on %d of %d boxes' % (put, len(have)))
     if notes:
         meta['notes'] = open(notes, encoding='utf-8').read()
-    return write(text, meta), rep
+    write(doc, meta)
+    return rep
 
 
 # ---------------------------------------------------------------- command line
@@ -382,7 +329,7 @@ def main():
         sys.exit(__doc__)
     cmd, path = a[0], a[1]
     rest = a[2:]
-    text = open(path, encoding='utf-8').read()
+    doc = dom.load(path)
 
     def opt(name, default=None):
         if name in rest:
@@ -392,19 +339,19 @@ def main():
             return v
         return default
 
-    def save(t):
-        open(path, 'w', encoding='utf-8').write(t)
+    def save():
+        doc.write(path)
 
     if cmd == 'show':
-        meta = read(text)
+        meta = read(doc)
         print(json.dumps(meta, indent=1, ensure_ascii=False) if meta else 'no <metadata id="diagram"> (an old file: svgmeta.py migrate)')
-        bx = boxes(text)
-        arrows = [l for l in text.split('\n') if is_arrow(l)]
+        bx = boxes(doc)
+        arrows = doc.arrows()
         print('%d boxes: %d with data-frame, %d with data-github; %d arrows, %d with data-kind' % (
             len(bx), sum(1 for v in bx.values() if v['frame']), sum(1 for v in bx.values() if v['github']), len(arrows),
-            sum(1 for l in arrows if arrow_of(l))))
+            sum(1 for p in arrows if arrow_of(p))))
     elif cmd == 'check':
-        ps = problems(text)
+        ps = problems(doc)
         for lvl, msg in ps:
             print(lvl.upper(), msg)
         print('metadata: %d errors, %d warnings' % (sum(1 for p in ps if p[0] == 'error'), sum(1 for p in ps if p[0] == 'warn')))
@@ -414,9 +361,10 @@ def main():
             sys.exit(__doc__)
         fa, fb = int(rest[0].lstrip('#')), int(rest[1].lstrip('#'))
         try:
-            save(drop(text, fa, fb, rest[2]))
+            drop(doc, fa, fb, rest[2])
         except KeyError as e:
             sys.exit(str(e))
+        save()
         print('updated %s: #%d -> #%d dropped and kept in "nopath"' % (path, fa, fb))
     elif cmd == 'kind':
         if len(rest) != 3:
@@ -425,21 +373,22 @@ def main():
         fa, fb, kind = int(rest[0].lstrip('#')), int(rest[1].lstrip('#')), rest[2]
         if kind not in draw.EDGE:
             sys.exit('unknown kind %r: use one of %s' % (kind, ', '.join(draw.EDGE)))
-        lines = text.split('\n')
-        hit = [i for i, l in enumerate(lines) if is_arrow(l) and (arrow_of(l) or (None, None))[:2] == (fa, fb)]
+        hit = [p for p in doc.arrows() if (arrow_of(p) or (None, None))[:2] == (fa, fb)]
         if len(hit) != 1:
             sys.exit('%d drawn arrows #%d -> #%d with data-from/data-to' % (len(hit), fa, fb))
-        mk = re.search(r'marker-end="url\(#([\w-]+)\)"', lines[hit[0]]).group(1)
+        mk = (hit[0].get('marker-end') or '')[len('url(#'):-1]
         if draw.EDGE[kind][2] != draw.base_marker(mk):
             sys.exit('#%d -> #%d has the arrowhead %s; %r needs %s: draw the arrow again' % (fa, fb, mk, kind, draw.EDGE[kind][2]))
-        lab = [w for i, a, b, w, m in drawn_arrows(text) if i == hit[0]]
-        if lab and lab[0] and lab[0] != kind:
-            sys.exit('#%d -> #%d carries the label %r: draw the arrow again to change it' % (fa, fb, lab[0]))
-        lines[hit[0]] = set_arrow(lines[hit[0]], fa, fb, kind)
-        save('\n'.join(lines))
+        lab = doc.label_of(hit[0])
+        if lab is not None and dom.label_word(lab) != kind:
+            sys.exit('#%d -> #%d carries the label %r: draw the arrow again to change it' % (fa, fb, dom.label_word(lab)))
+        set_arrow(hit[0], fa, fb, kind)
+        if lab is not None:
+            lab.set('data-arrow', hit[0].get('id'))
+        save()
         print('updated %s: #%d %s #%d' % (path, fa, kind, fb))
     elif cmd in ('decide', 'ignore', 'nopath', 'notes'):
-        meta = read(text)
+        meta = read(doc)
         if meta is None:
             sys.exit('%s has no metadata block: run svgmeta.py migrate first' % path)
         if cmd == 'decide':
@@ -471,20 +420,21 @@ def main():
                 print(meta['notes'])
                 return
             meta['notes'] = open(src, encoding='utf-8').read()
-        save(write(text, meta))
+        write(doc, meta)
+        save()
         print('updated %s' % path)
     elif cmd == 'migrate':
         if not rest:
             sys.exit(__doc__)
         out = rest.pop(0)
         roots = opt('--roots', '')
-        text, rep = migrate(text, opt('--repo'), [r for r in roots.replace('#', '').split(',') if r.strip()], opt('--snapshot'), opt('--notes'))
+        rep = migrate(doc, opt('--repo'), [r for r in roots.replace('#', '').split(',') if r.strip()], opt('--snapshot'), opt('--notes'))
         if os.path.exists(out) and os.path.abspath(out) != os.path.abspath(path):
             sys.exit('%s exists: give a new name (a migrated file is a new revision)' % out)
-        open(out, 'w', encoding='utf-8').write(text)
+        doc.write(out)
         for r in rep:
             print(r)
-        ps = problems(text)
+        ps = problems(doc)
         print('wrote %s; metadata: %d errors, %d warnings (svgmeta.py check %s)' % (out, sum(1 for p in ps if p[0] == 'error'), sum(1 for p in ps if p[0] == 'warn'), out))
     else:
         sys.exit(__doc__)

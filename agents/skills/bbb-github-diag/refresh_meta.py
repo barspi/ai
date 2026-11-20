@@ -68,7 +68,7 @@ def complete(owner, name, n, d):
     return d
 
 
-def discover(repo, svg_text, live, since, meta):
+def discover(repo, doc, live, since, meta):
     """Print items created, closed or merged since `since` that are not boxes, only when they link to a box."""
     r = subprocess.run(['gh', 'api', 'repos/%s/issues?state=all&since=%s&per_page=100&sort=updated&direction=desc' % (repo, since),
                         '--paginate', '--jq', '.[]|{number,title,body,state,pr:(.pull_request!=null),merged:(.pull_request.merged_at//""),created:.created_at,closed:(.closed_at//""),user:.user.login}'],
@@ -76,20 +76,19 @@ def discover(repo, svg_text, live, since, meta):
     if r.returncode:
         sys.exit('gh failed: ' + r.stderr.strip())
     items = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
-    for ln in discover_lines(svg_text, live, since, meta, items):
+    for ln in discover_lines(doc, live, since, meta, items):
         print(ln)
 
 
-def discover_lines(svg_text, live, since, meta, items):
+def discover_lines(doc, live, since, meta, items):
     """discover()'s report from items already read ({number, title, body, state, pr, merged, created, closed, user}): one line per
-    item created, closed or merged since `since` that is not a box and names a box or is named by one; then the same-area groups
-    and the counts. lineage.py gets the items from its one GraphQL search."""
+    item created, closed or merged since `since` that is not a box and names a box or is named by one (in the text the box shows);
+    then the same-area groups and the counts. lineage.py gets the items from its one GraphQL search."""
+    import dom
     out = []
     emit = out.append
     boxset = {n for n in live}
-    box_text = {}
-    for m in re.finditer(r'<g id="n(\d+)"[^>]*>(.*?)</g>', svg_text, flags=re.S):
-        box_text[int(m.group(1))] = re.sub(r'<[^>]+>', ' ', m.group(2))
+    box_text = {n: dom.visible(b) for n, b in doc.boxes().items()}
     area = {}
     for n, v in live.items():
         for x in (re.match(r'\s*([^:]{2,40}):', v.get('title', '')) or [None, ''])[1].split(','):
@@ -266,60 +265,55 @@ def enrich(live, texts, decided, nums):
             live[n]['duplicateOf'] = rules.duplicate_of(texts[n])
 
 
-def apply_live(text, live, texts, touched, old0, head, repo):
+def apply_live(doc, live, texts, touched, old0, head, repo):
     """refresh_meta.py --apply on a diagram in memory: pills, colours, notes, the header (svg_state.apply, draw.set_header), arrows
     GitHub no longer has taken out and the relations a box GitHub changed (touched) now has drawn (relate.py; add_nodes.add in this
-    process), labels placed again on arrows a taller box made shorter. old0 {n: record at the last refresh}. Returns (text, log,
-    lines that need a human)."""
+    process), labels placed again on arrows a taller box made shorter. old0 {n: record at the last refresh}. Changes doc; returns
+    (log, lines that need a human)."""
     import add_nodes, contextlib, io
     import svg_state
-    text, log, rep = svg_state.apply(text, live, repo)
+    log, rep = svg_state.apply(doc, live, repo)
     import draw             # the header says which commit of which branch the facts were read against; no lines on arrow direction
-    text, hlog = draw.set_header(text, repo, (head or {}).get('sha'), (head or {}).get('branch'))
-    log += hlog
+    log += draw.set_header(doc, repo, (head or {}).get('sha'), (head or {}).get('branch'))
     # a box whose updatedAt changed may have new relations on GitHub: the ones with a box at the other end are drawn (relate.py)
     import relate
     tt = {n: texts[n] for n in touched if n in texts}
-    out = relate.dropped(text, old0, live, touched, tt, repo)          # a link GitHub no longer has ("unblocked"): its arrow goes
+    out = relate.dropped(doc, old0, live, touched, tt, repo)           # a link GitHub no longer has ("unblocked"): its arrow goes
     if out:
-        import move, hops
-        lines = text.split('\n')
-        gone = set()
-        for i, ln in enumerate(lines):
-            at = svgmeta.is_arrow(ln) and svgmeta.arrow_of(ln)
-            if at and at in out:
-                gone |= set(move.take_out(lines, i))
-        text = '\n'.join(l for k, l in enumerate(lines) if k not in gone)
-        text, _, _ = hops.add_hops(text)
+        import hops
+        for p in doc.arrows():
+            if svgmeta.arrow_of(p) in out:
+                doc.remove_arrow(p)
+        hops.add_hops(doc)
         log += ['arrow taken out: #%d %s #%d (GitHub no longer has that link, and the text does not say it)' % (a, k, b) for a, b, k in out]
-    want, rrep = relate.missing(text, live, touched, tt, repo)
+    want, rrep = relate.missing(doc, live, touched, tt, repo)
     from_text = {ln for ln in rrep if ln.startswith('drawn from the text: ')}
     rep += [ln for ln in rrep if ln not in from_text]            # the rest needs a human (another word drawn, nopath, a mention)
-    if want:                                       # drawn in this process: add_nodes.add on the text in memory
+    if want:                                       # drawn in this process: add_nodes.add on the document in memory
         buf = io.StringIO()
+        trial = doc.copy()
         try:
             with contextlib.redirect_stdout(buf):
-                text2 = add_nodes.add(text, {'repo': repo, 'boxes': [], 'arrows': [{'from': a, 'to': b, 'kind': k} for a, b, k in want]})
+                add_nodes.add(trial, {'repo': repo, 'boxes': [], 'arrows': [{'from': a, 'to': b, 'kind': k} for a, b, k in want]})
         except SystemExit as e:
             rep.append('new relations not drawn (add_nodes.add stopped): %s' % e)
         else:
-            text = text2
+            doc.take(trial)
             said = {re.match(r'drawn from the text: #(\d+) (.+?) #(\d+) \((.*)\)$', ln).groups(): ln for ln in from_text}
             said = {(int(f), int(t), k): why for (f, k, t, why) in said}
             log += ['arrow drawn: #%d %s #%d (%s)' % (a, k, b, said.get((a, b, k), 'a new link on GitHub')) for a, b, k in want]
             rep += [ln[len('PROBLEM '):] for ln in buf.getvalue().splitlines() if ln.startswith('PROBLEM')]
     if any('taller' in ln or 'box +' in ln or 'box -' in ln for ln in log):     # a box grew: the arrows into its bottom got shorter
         import model
-        text, moved, bad = model.relabel(text, hop_pad=20)
+        moved, bad = model.relabel(doc, hop_pad=20)
         if moved:
             log.append('labels placed again on arrows a taller box made shorter: %d' % moved)
         rep += ['label near (%d,%d): %s' % b for b in bad]
-
-    return text, log, rep
+    return log, rep
 
 
 def main():
-    import argparse
+    import argparse, dom
     ap = argparse.ArgumentParser()
     ap.add_argument('repo'); ap.add_argument('svg'); ap.add_argument('old_snapshot', nargs='?', help=argparse.SUPPRESS)
     ap.add_argument('--snapshot-out', help='also write the records to this JSON file (a working file for a first picture)')
@@ -335,44 +329,35 @@ def main():
     import datetime
     run_start = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     owner, name = repo.split('/')
-    text = open(svg).read()
-    nums = sorted({int(n) for n in re.findall(r'<g id="n(\d+)"', text)})
-    pills, kinds = {}, {}
-    for m in re.finditer(r'<g id="n(\d+)"[^>]*>(.*?)</g>', text, flags=re.S):
-        kinds[int(m.group(1))] = box_header.kind_of(m.group(2)) or '?'
-        w = re.findall(r'>(open|closed|merged|waiting|draft)<', m.group(2))
-        pills[int(m.group(1))] = w[-1] if w else '?'
+    doc = dom.load(svg)
+    nums = sorted(doc.boxes())
+    pills, kinds = _pills_kinds(doc)
 
     live, head = fetch_records(owner, name, nums, run_start)
 
     # why each closed issue was closed (rules.close_verdict): the user's recorded answer, GitHub's reason and closer, then the last
     # comments, read in ONE extra call and only for the issues the record alone does not settle
-    import rules, svgmeta as _sm
-    decided = {x['num']: x for x in ((_sm.read(text) or {}).get('closed') or [])}
+    import rules
+    decided = {x['num']: x for x in ((svgmeta.read(doc) or {}).get('closed') or [])}
     unsettled = [n for n in nums if n not in decided and rules.needs_text(live[n])]
     unsettled += [n for n in nums if live[n].get('kind') == 'PR' and live[n].get('state') == 'closed']    # what replaced a closed PR
     # the boxes GitHub changed since the last refresh (updatedAt): their text is read in the same call, for new relations (relate.py)
-    old0 = {n: r['github'] for n, r in _sm.boxes(text).items() if r.get('github')}
+    old0 = {n: r['github'] for n, r in svgmeta.boxes(doc).items() if r.get('github')}
     touched = [n for n in nums if not live[n].get('missing') and (old0.get(n) or {}).get('updatedAt') != live[n].get('updatedAt')]
     unsettled += [n for n in touched if n not in unsettled]
     texts = fetch_texts(owner, name, unsettled)
     enrich(live, texts, decided, nums)
 
-    if opts.apply:          # local text edits on the boxes (see svg_state.py); no layout work, no rebuild
-        text, log, rep = apply_live(text, live, texts, touched, old0, head, repo)
-        open(svg, 'w').write(text)
+    if opts.apply:          # edits of the boxes' elements (see svg_state.py); no layout work, no rebuild
+        log, rep = apply_live(doc, live, texts, touched, old0, head, repo)
         print('--- applied to %s (%d edits) ---' % (svg, len(log)))
         for ln in log:
             print('  ' + ln)
         for ln in rep:
             print('  NEEDS A HUMAN: ' + ln)
-        pills, kinds = {}, {}
-        for m in re.finditer(r'<g id="n(\d+)"[^>]*>(.*?)</g>', text, flags=re.S):
-            kinds[int(m.group(1))] = box_header.kind_of(m.group(2)) or '?'
-            w =re.findall(r'>(open|closed|merged|waiting|draft)<', m.group(2))
-            pills[int(m.group(1))] = w[-1] if w else '?'
+        pills, kinds = _pills_kinds(doc)
 
-    kept = svgmeta.boxes(text)
+    kept = svgmeta.boxes(doc)
     old = {n: kept[n]['github'] for n in nums if kept.get(n, {}).get('github')}
     changed = 0
     for n in nums:
@@ -409,7 +394,7 @@ def main():
         S = set(nums)
         print('--- GitHub-native relations between boxes ---')
         for n in nums:
-            rel = live[n].get('rel') or {}       # not `r`: that name holds a subprocess result above
+            rel = live[n].get('rel') or {}
             for c in rel.get('children', []):
                 if c in S: print('#%d child #%d   (sub-issue)' % (n, c))
             for c in rel.get('blockedBy', []):
@@ -423,11 +408,8 @@ def main():
     if opts.umbrellas:       # umbrella by title, no sub-issues: its children can only be inferred from its text
         ub = [n for n in nums if live[n].get('kind') == 'ISSUE' and not live[n]['rel']['children'] and re.search('umbrella', live[n]['title'], re.I)]
         if ub:
-            q2 = 'query{repository(owner:"%s",name:"%s"){%s}}' % (owner, name, ' '.join('i%d:issue(number:%d){body}' % (n, n) for n in ub))
-            r2 = subprocess.run(['gh', 'api', 'graphql', '-f', 'query=' + q2], capture_output=True, text=True)
-            if r2.returncode:
-                sys.exit('gh failed: ' + r2.stderr.strip())
-            bodies = json.loads(r2.stdout)['data']['repository']
+            bodies = gql('query($o:String!,$n:String!){repository(owner:$o,name:$n){%s}}' % ' '.join(
+                'i%d:issue(number:%d){body}' % (n, n) for n in ub), 'umbrella bodies', len(ub), {'o': owner, 'n': name})['repository'] or {}
             print('--- umbrellas by title without sub-issues: issues their body names (infer the children from this and the text) ---')
             S = set(nums)
             for n in ub:
@@ -437,25 +419,25 @@ def main():
                 print('#%d  task list names %s | other mentions %s | boxes among them: %s' % (
                     n, task or '-', other or '-', sorted((set(task) | set(other)) & S) or '-'))
 
-    meta = svgmeta.read(text)
+    meta = svgmeta.read(doc)
     if opts.discover:
-        discover(repo, text, live, opts.since or (meta or {}).get('lastRun') or max(v['updatedAt'] for v in live.values() if 'updatedAt' in v), meta or {})
+        discover(repo, doc, live, opts.since or (meta or {}).get('lastRun') or max(v['updatedAt'] for v in live.values() if 'updatedAt' in v), meta or {})
     for n in nums:              # the records go back into the boxes they describe
         if not live[n].get('missing'):
-            text = svgmeta.set_box(text, n, github=live[n])
+            svgmeta.set_box(doc, n, github=live[n])
     if meta is not None:
         if not opts.since:      # an explicit window is a look-back, it must not hide candidates from the next run
             meta['lastRun'] = run_start
         if head:                # the default branch's head when the facts were read (the header's "Facts as of")
             meta['asOf'] = head
-        text = svgmeta.write(text, meta)
+        svgmeta.write(doc, meta)
     else:
         print('NOTE: %s has no metadata block, so lastRun is not kept: run svgmeta.py migrate on the next revision' % svg)
     if opts.apply:              # with the states written: a `blocked by` arrow whose blocker closed or merged goes grey (and back)
         import svg_state
-        text, grey = svg_state.grey_resolved(text)
+        grey = svg_state.grey_resolved(doc)
         print('blocked by arrows greyed (blocker closed or merged): %d%s' % (len(grey), ''.join(' #%d->#%d' % ab for ab in grey)))
-    open(svg, 'w').write(text)
+    doc.write(svg)
     if opts.snapshot_out:
         out_snap = {str(n): live[n] for n in nums}
         out_snap['_meta'] = {'lastRun': run_start, 'ignored': (meta or {}).get('ignored', []), 'asOf': head}
@@ -472,3 +454,9 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+
+def _pills_kinds(doc):
+    import svg_state
+    bx = doc.boxes()
+    return ({n: svg_state.pill_of(b) or '?' for n, b in bx.items()}, {n: box_header.kind_of(b) or '?' for n, b in bx.items()})

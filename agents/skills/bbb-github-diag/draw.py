@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Drawing pieces shared by build.py, add_nodes.py and relayout.py: the box, the arrow vocabulary, the legend, the page frame.
 
-Nothing here decides a position. A caller gives a box its x, y and gets markup and a size back; an arrow gets its points from route.py.
+Nothing here decides a position. A caller gives a box its x, y and gets an element (dom.py) and a size back; an arrow gets its points
+from route.py. Every piece is built as elements, never as markup text.
 
 Text rules kept in one place:
 - Titles and notes wrap by the measured width of the real font (fonts.py), never by a character count. The box is always 260 wide;
@@ -13,7 +14,7 @@ import os, re, sys, tempfile
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fonts import load
-import box_header, svgmeta
+import box_header, dom, svgmeta
 
 PAGE, INK, INK2 = '#ebe5d7', '#1c2430', '#3b4350'   # the page is a step darker than a frame's inside (FRAME_FILL_OPACITY)
 FRAME_FILL_OPACITY = '0.5'                          # white over the page: a frame reads as a lighter panel among many arrows
@@ -75,17 +76,14 @@ def base_marker(mk):
 
 
 def marker_def(mk, col):
-    """One filled triangle arrowhead, as every arrow word but `supersedes` has."""
-    return ('<marker id="%s" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" '
-            'orient="auto"><path d="M0,0 L12,6 L0,12 z" fill="%s"/></marker>' % (mk, col))
+    """One filled triangle arrowhead, as every arrow word but `supersedes` has: a <marker> element."""
+    return dom.E('marker', {'id': mk, 'viewBox': '0 0 12 12', 'refX': '11', 'refY': '6', 'markerWidth': '11', 'markerHeight': '11',
+                            'markerUnits': 'userSpaceOnUse', 'orient': 'auto'},
+                 children=[dom.E('path', {'d': 'M0,0 L12,6 L0,12 z', 'fill': col}, tail=None)])
 
 
 def fmt(v):
     return ('%.1f' % v).rstrip('0').rstrip('.')
-
-
-def esc(t):
-    return t.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').encode('ascii', 'xmlcharrefreplace').decode()
 
 
 _bold = load('bold', 46)
@@ -139,6 +137,44 @@ def wrap_px(text, style, size, maxw=INNER):
     return [render(ws) for ws in lines + ([cur] if cur else [])]
 
 
+def link_el(repo, num, pr, tip=None):
+    """The `<a>` of an item number: a link to its issue or pull request, its title as a tooltip, the number underlined."""
+    u = 'https://github.com/%s/%s/%s' % (repo, 'pull' if pr else 'issues', num)
+    a = dom.E('a', {'href': u, dom.HREF: u, 'target': '_blank'}, tail=None)
+    if tip is not None:
+        a.append(dom.E('title', {}, tip, tail=None))
+    a.append(dom.E('tspan', {'style': 'text-decoration:underline'}, '#%s' % num, tail=None))
+    return a
+
+
+def rich_into(el, t, link):
+    """Append one title or note line to the text element el: every #N a link (link(num, pr) -> `<a>`; a `PR #N` links a pull
+    request), **bold** and ~~struck~~ runs as styled tspans."""
+    if '**' in t or '~~' in t:
+        for p, mk in marked(t):
+            if mk:
+                ts = dom.E('tspan', {'style': MARK_STYLE[mk]}, tail=None)
+                rich_into(ts, p, link)
+                el.append(ts)
+            else:
+                rich_into(el, p, link)
+        return
+    pos = 0
+    for m in re.finditer(r'#(\d+)', t):
+        pr = True if t[:m.start()].endswith('PR ') else None
+        box_header.add_text(el, t[pos:m.start()])
+        el.append(link(m.group(1), pr))
+        pos = m.end()
+    box_header.add_text(el, t[pos:])
+
+
+def text_line(cls, x, y, t, link):
+    """A `<text class=cls>` line with the rich content of t (rich_into)."""
+    el = dom.E('text', {'class': cls, 'x': x, 'y': y})
+    rich_into(el, t, link)
+    return el
+
+
 class Ctx:
     """What a box needs to know about the diagram: the repository, the titles (link tooltips) and which numbers are pull requests."""
 
@@ -147,20 +183,7 @@ class Ctx:
 
     def link(self, num, pr=None):
         pr = (str(num) in self.prs) if pr is None else pr
-        u = 'https://github.com/%s/%s/%s' % (self.repo, 'pull' if pr else 'issues', num)
-        tip = '<title>%s</title>' % esc(self.titles[str(num)]) if str(num) in self.titles else ''
-        return '<a href="%s" xlink:href="%s" target="_blank">%s<tspan style="text-decoration:underline">#%s</tspan></a>' % (u, u, tip, num)
-
-    def rich(self, t):
-        """Escape a line, link every #N (a `PR #N` links a pull request), bold **text** and strike ~~text~~."""
-        if '**' in t or '~~' in t:
-            return ''.join(('<tspan style="%s">%s</tspan>' % (MARK_STYLE[mk], self.rich(p))) if mk else self.rich(p) for p, mk in marked(t))
-        out, pos = '', 0
-        for m in re.finditer(r'#(\d+)', t):
-            pr = True if t[:m.start()].endswith('PR ') else None
-            out += esc(t[pos:m.start()]) + self.link(m.group(1), pr)
-            pos = m.end()
-        return out + esc(t[pos:])
+        return link_el(self.repo, num, pr, self.titles.get(str(num)))
 
 
 def box_lines(b):
@@ -177,21 +200,24 @@ def box_height(b, min_h=0):
     return max(min_h, 78 + 15 * len(title) + 14 * len(notes) + (14 if b.get('mono') else 0))
 
 
+def _who(st, b):
+    if st['kind'] == 'PR':
+        return 'by ' + b['author'] if b.get('author') else None
+    names = b.get('assignees') or []
+    return '?' if not names else names[0] + (' +%d' % (len(names) - 1) if len(names) > 1 else '')
+
+
 def two_lines(ctx, b):
     """Does the first line of this box (tag, number, arrow, name) need a second line? Then a collapsed box needs 78px, not 62px."""
     st = STY[b['state']]
     pr = st['kind'] == 'PR'
-    if pr:
-        who = 'by ' + esc(b['author']) if b.get('author') else None
-    else:
-        names = b.get('assignees') or []
-        who = esc('?' if not names else names[0] + (' +%d' % (len(names) - 1) if len(names) > 1 else ''))
     limit = 248 - st['pw'] - (31 if st.get('cross') else 6)
-    return box_header.header(14, 28, st['stroke'], st['kind'], ctx.link(b['num'], pr), who, bool(b.get('umbrella')) and not pr, limit)[1]
+    return box_header.header(14, 28, st['stroke'], st['kind'], ctx.link(b['num'], pr), _who(st, b), bool(b.get('umbrella')) and not pr, limit)[1]
 
 
 def box(ctx, b, x, y, min_h=0):
-    """Markup of one full box. b: num, state, title, meta, notes, mono, assignees, author, umbrella, new. Returns (markup, height)."""
+    """One full box as a `<g id="nN">` element. b: num, state, title, meta, notes, mono, assignees, author, umbrella, new, frame,
+    github. Returns (element, height)."""
     st = STY[b['state']]
     num = b['num']
     pr = st['kind'] == 'PR'
@@ -199,238 +225,221 @@ def box(ctx, b, x, y, min_h=0):
     title, notes = box_lines(b)
     t = len(title)
     h = box_height(b, min_h)
-    o = [svgmeta.box_open(num, b.get('frame'), b.get('github')),      # with the box's frame and GitHub record (svgmeta.py)
-         '<rect x="%s" y="%s" width="260" height="%s" rx="10" fill="%s" stroke="%s" stroke-width="%s"%s/>' % (
-             fmt(x), fmt(y), fmt(h), st['fill'], st['stroke'], 2.6 if umb else 1.6, ' stroke-dasharray="6 4"' if st.get('dashed') else '')]
+    E = dom.E
+    o = [E('rect', {'x': x, 'y': y, 'width': '260', 'height': h, 'rx': '10', 'fill': st['fill'], 'stroke': st['stroke'],
+                    'stroke-width': '%s' % (2.6 if umb else 1.6), 'stroke-dasharray': '6 4' if st.get('dashed') else None})]
     if umb:                                                  # the double border of an umbrella
-        o.append('<rect x="%s" y="%s" width="252" height="%s" rx="7" fill="none" stroke="%s" stroke-width="0.9"/>' % (fmt(x + 4), fmt(y + 4), fmt(h - 8), st['stroke']))
-    if pr:
-        who = 'by ' + esc(b['author']) if b.get('author') else None
-    else:
-        names = b.get('assignees') or []
-        who = esc('?' if not names else names[0] + (' +%d' % (len(names) - 1) if len(names) > 1 else ''))
+        o.append(E('rect', {'x': x + 4, 'y': y + 4, 'width': '252', 'height': h - 8, 'rx': '7', 'fill': 'none', 'stroke': st['stroke'],
+                            'stroke-width': '0.9'}))
     limit = x + 248 - st['pw'] - (31 if st.get('cross') else 6)         # the cross's left edge is 19px left of the pill, and 12px clear of it
-    o.append(box_header.header(x + 14, y + 28, st['stroke'], st['kind'], ctx.link(num, pr), who, umb, limit)[0])
-    o.append('<rect x="%.1f" y="%s" width="%s" height="20" rx="10" fill="%s"/>' % (x + 248 - st['pw'], fmt(y + 13), st['pw'], st['pill']))
-    o.append('<text class="pill" x="%.1f" y="%s" text-anchor="middle" style="fill:%s">%s</text>' % (x + 248 - st['pw'] / 2, fmt(y + 27), st['fill'], st['word']))
+    o += box_header.header(fmt(x + 14), fmt(y + 28), st['stroke'], st['kind'], ctx.link(num, pr), _who(st, b), umb, limit)[0]
+    o.append(E('rect', {'x': '%.1f' % (x + 248 - st['pw']), 'y': y + 13, 'width': '%s' % st['pw'], 'height': '20', 'rx': '10', 'fill': st['pill']}))
+    o.append(E('text', {'class': 'pill', 'x': '%.1f' % (x + 248 - st['pw'] / 2), 'y': y + 27, 'text-anchor': 'middle',
+                        'style': 'fill:%s' % st['fill']}, st['word']))
     if st.get('stripes'):                                    # a pull request closed without merging: soft red stripes under the text
-        o.append('<defs><pattern id="stripes%s" width="22" height="22" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="9" height="22" fill="#b84a4a" fill-opacity=".10"/></pattern></defs>' % num)
-        o.append('<rect x="%s" y="%s" width="260" height="%s" rx="10" fill="url(#stripes%s)"/>' % (fmt(x), fmt(y), fmt(h), num))
+        pat = E('pattern', {'id': 'stripes%s' % num, 'width': '22', 'height': '22', 'patternUnits': 'userSpaceOnUse',
+                            'patternTransform': 'rotate(45)'}, tail=None,
+                children=[E('rect', {'width': '9', 'height': '22', 'fill': '#b84a4a', 'fill-opacity': '.10'}, tail=None)])
+        o.append(E('defs', {}, tail=None, children=[pat]))
+        o.append(E('rect', {'x': x, 'y': y, 'width': '260', 'height': h, 'rx': '10', 'fill': 'url(#stripes%s)' % num}))
     if st.get('cross'):                                      # and a red cross left of the pill
         kx, ky = x + 248 - st['pw'] - 13, y + 23
-        o.append('<line x1="%s" y1="%s" x2="%s" y2="%s" stroke="#ff2a2a" stroke-width="2.8" stroke-linecap="round"/>' % (fmt(kx - 6), fmt(ky - 6), fmt(kx + 6), fmt(ky + 6)))
-        o.append('<line x1="%s" y1="%s" x2="%s" y2="%s" stroke="#ff2a2a" stroke-width="2.8" stroke-linecap="round"/>' % (fmt(kx + 6), fmt(ky - 6), fmt(kx - 6), fmt(ky + 6)))
+        for s1 in (1, -1):
+            o.append(E('line', {'x1': kx - 6 * s1, 'y1': ky - 6, 'x2': kx + 6 * s1, 'y2': ky + 6, 'stroke': '#ff2a2a',
+                                'stroke-width': '2.8', 'stroke-linecap': 'round'}))
     for i, l in enumerate(title):
-        o.append('<text class="ttl" x="%s" y="%s">%s</text>' % (fmt(x + 14), fmt(y + 55 + 15 * i), ctx.rich(l)))
-    o.append('<line x1="%s" y1="%s" x2="%s" y2="%s" stroke="%s" stroke-opacity="0.35"/>' % (fmt(x + 14), fmt(y + 52 + 15 * t), fmt(x + 246), fmt(y + 52 + 15 * t), st['stroke']))
-    o.append('<text class="meta" x="%s" y="%s">%s</text>' % (fmt(x + 14), fmt(y + 65 + 15 * t), esc(b.get('meta', ''))))
+        o.append(text_line('ttl', x + 14, y + 55 + 15 * i, l, ctx.link))
+    o.append(E('line', {'x1': x + 14, 'y1': y + 52 + 15 * t, 'x2': x + 246, 'y2': y + 52 + 15 * t, 'stroke': st['stroke'],
+                        'stroke-opacity': '0.35'}))
+    o.append(E('text', {'class': 'meta', 'x': x + 14, 'y': y + 65 + 15 * t}, b.get('meta', '')))
     ny = y + 79 + 15 * t
     if b.get('mono'):
-        o.append('<text class="mono" x="%s" y="%s">%s</text>' % (fmt(x + 14), fmt(ny), esc(b['mono'])))
+        o.append(E('text', {'class': 'mono', 'x': x + 14, 'y': ny}, b['mono']))
         ny += 14
     for i, n in enumerate(notes):
-        o.append('<text class="note" x="%s" y="%s">%s</text>' % (fmt(x + 14), fmt(ny + 14 * i), ctx.rich(n)))
+        o.append(text_line('note', x + 14, ny + 14 * i, n, ctx.link))
     if b.get('new'):
-        o += new_pill(x, y)
-    o.append('</g>')
-    return '\n'.join(o), h
+        o.append(new_pill(x, y))
+    return dom.group(svgmeta.box_attrs(num, b.get('frame'), b.get('github')), o), h
 
 
 def new_pill(x, y):
     """The red `new` corner ribbon, rotated -45 degrees, centred 3px inside the top-left corner of a box at x, y."""
     cx, cy, pw, ph = x + 3, y + 3, 47.0, 21.7
-    return ['<g transform="rotate(-45 %s %s)">' % (fmt(cx), fmt(cy)),
-            '<rect x="%s" y="%s" width="%s" height="%s" rx="%s" fill="#ff2a2a" stroke="%s" stroke-width="1.2"/>' % (fmt(cx - pw / 2), fmt(cy - ph / 2), pw, ph, ph / 2, PAGE),
-            '<text class="pill" x="%s" y="%s" text-anchor="middle" style="fill:#ffffff;font-size:15.75px;letter-spacing:.9px">new</text>' % (fmt(cx + .45), fmt(cy + 4.2)),
-            '</g>']
+    return dom.group({'transform': 'rotate(-45 %s %s)' % (fmt(cx), fmt(cy))}, [
+        dom.E('rect', {'x': cx - pw / 2, 'y': cy - ph / 2, 'width': '%s' % pw, 'height': '%s' % ph, 'rx': '%s' % (ph / 2),
+                       'fill': '#ff2a2a', 'stroke': PAGE, 'stroke-width': '1.2'}),
+        dom.E('text', {'class': 'pill', 'x': cx + .45, 'y': cy + 4.2, 'text-anchor': 'middle',
+                       'style': 'fill:#ffffff;font-size:15.75px;letter-spacing:.9px'}, 'new')])
 
 
 def arrow(pts, kind, a=None, b=None):
-    """The path of one arrow from box a to box b. Points are final coordinates; hops.py adds the jump arcs afterwards. With a and b the
-    path carries data-from, data-to and data-kind (svgmeta.py), so the arrow's meaning never depends on reading its geometry."""
+    """The path element of one arrow from box a to box b. Points are final coordinates; hops.py adds the jump arcs afterwards. With a
+    and b the path carries data-from, data-to and data-kind (svgmeta.py) and its id, so the arrow's meaning never depends on reading
+    its geometry."""
     col, dash, mk = EDGE[kind][:3]
-    d = 'M' + ' L'.join('%s,%s' % (fmt(px), fmt(py)) for px, py in pts)
-    return '<path d="%s" fill="none" stroke="%s" stroke-width="1.9"%s stroke-linejoin="round" marker-end="url(#%s)"%s/>' % (d, col, ' stroke-dasharray="7 5"' if dash else '', mk,
-                                                                                                         svgmeta.arrow_attrs(a, b, kind) if a is not None else '')
+    p = dom.E('path', {'d': 'M' + ' L'.join('%s,%s' % (fmt(px), fmt(py)) for px, py in pts), 'fill': 'none', 'stroke': col,
+                       'stroke-width': '1.9', 'stroke-dasharray': '7 5' if dash else None, 'stroke-linejoin': 'round',
+                       'marker-end': 'url(#%s)' % mk})
+    if a is not None:
+        for k, v in svgmeta.arrow_attrs(a, b, kind).items():
+            p.set(k, v)
+        p.set('id', dom.arrow_id(a, b, kind))
+    return p
 
 
-def label(kind, cx, cy, shift=None):
-    """The opaque label of an arrow, centred on cx, cy: a rectangle and its text (two lines of markup).
-    shift (dx, dy): a label BESIDE its shaft (an arrow too short to carry one, route.place_label_beside). Its x and y stay on the shaft,
-    so every script finds its arrow the usual way; a transform draws it shift px away. label_box gives the rectangle as drawn."""
+def label(kind, cx, cy, shift=None, arrow_id=None):
+    """The opaque label of an arrow, centred on cx, cy: a `<g class="label" data-arrow=...>` with its rectangle and its text.
+    shift (dx, dy): a label BESIDE its shaft (an arrow too short to carry one, route.place_label_beside). Its x and y stay on the
+    shaft; a transform draws it shift px away. dom.label_box gives the rectangle as drawn."""
     col, w = EDGE[kind][0], label_width(kind)
-    tr = ' transform="translate(%.1f,%.1f)"' % shift if shift else ''
-    return ['<rect x="%.1f" y="%.1f" width="%s" height="18.0" rx="4" fill="#fffdf7" stroke="%s" stroke-width="0.9"%s/>' % (cx - w / 2, cy - 9, w, col, tr),
-            '<text class="lbl" x="%.1f" y="%.1f" text-anchor="middle" style="fill:%s"%s>%s</text>' % (cx, cy + 4, col, tr, esc(kind))]
-
-
-LABEL_RECT = re.compile(r'<rect x="([\d.-]+)" y="([\d.-]+)" width="([\d.]+)" height="([\d.]+)" rx="4" fill="#fffdf7"')
-LABEL_SHIFT = re.compile(r' transform="translate\(([-\d.]+),([-\d.]+)\)"')
-
-
-def label_shift(line):
-    """(dx, dy) of a label drawn beside its shaft (draw.label shift), else None."""
-    m = LABEL_SHIFT.search(line)
-    return (float(m.group(1)), float(m.group(2))) if m else None
-
-
-def label_box(lines, i):
-    """The rectangle of the label at lines[i] as it is drawn (x, y, w, h): label_at's, moved by its shift. Use it for what a label
-    covers; use label_at's x, y (on the shaft) to find its arrow."""
-    lab = label_at(lines, i)
-    if not lab:
-        return None
-    dx, dy = label_shift(lines[i]) or (0.0, 0.0)
-    return lab[0] + dx, lab[1] + dy, lab[2], lab[3]
-
-
-def label_at(lines, i):
-    """Read the label that starts at lines[i]: a rectangle (any height) followed by one or more `<text class="lbl"` lines (a two-line label
-    such as "evidence, / does not close" is 30px tall). Returns (x, y, w, h, n_text_lines, word) or None; word joins the text lines."""
-    m = LABEL_RECT.match(lines[i])
-    if not m:
-        return None
-    n = 0
-    while i + 1 + n < len(lines) and lines[i + 1 + n].startswith('<text class="lbl"'):
-        n += 1
-    if not n:
-        return None
-    word = ' '.join(re.sub(r'<[^>]+>', '', lines[i + 1 + k]).replace('&amp;', '&') for k in range(n))
-    x, y, w, h = (float(v) for v in m.groups())
-    return x, y, w, h, n, word
-
-
-def move_label(lines, i, cx, cy, shift=None):
-    """Put the label at lines[i] with its centre on (cx, cy): the rectangle and every text line move by the same amount, so a label of any
-    height stays whole. shift: drawn beside the shaft (see label); without it, a label that was beside its shaft is on it again.
-    Edits `lines` in place."""
-    x, y, w, h, n, _ = label_at(lines, i)
-    dx, dy = (cx - w / 2) - x, (cy - h / 2) - y
-    tr = ' transform="translate(%.1f,%.1f)"' % shift if shift else ''
-    for k in range(i, i + 1 + n):
-        s = LABEL_SHIFT.sub('', lines[k])
-        s = re.sub(r'x="([\d.-]+)" y="([\d.-]+)"', lambda m: 'x="%.1f" y="%.1f"' % (float(m.group(1)) + dx, float(m.group(2)) + dy), s, count=1)
-        if tr:
-            s = re.sub(r'(/?>)', tr + r'\1', s, count=1)
-        lines[k] = s
+    tr = 'translate(%.1f,%.1f)' % tuple(shift) if shift else None
+    return dom.group({'class': 'label', 'data-arrow': arrow_id}, [
+        dom.E('rect', {'x': '%.1f' % (cx - w / 2), 'y': '%.1f' % (cy - 9), 'width': '%s' % w, 'height': '18.0', 'rx': '4',
+                       'fill': '#fffdf7', 'stroke': col, 'stroke-width': '0.9', 'transform': tr}),
+        dom.E('text', {'class': 'lbl', 'x': '%.1f' % cx, 'y': '%.1f' % (cy + 4), 'text-anchor': 'middle', 'style': 'fill:%s' % col,
+                       'transform': tr}, kind)])
 
 
 def frame(x, y, w, h, title):
-    """A dotted frame that names an area of work (it names no relation)."""
-    return ['<rect x="%s" y="%s" width="%s" height="%s" rx="18" fill="#ffffff" fill-opacity="%s" stroke="#8d877e" stroke-width="1.6" stroke-dasharray="2 6" stroke-linecap="round"/>' % (fmt(x), fmt(y), fmt(w), fmt(h), FRAME_FILL_OPACITY),
-            '<text class="ftl" x="%s" y="%s">%s</text>' % (fmt(x + 16), fmt(y + 24), esc(title))]
+    """A dotted frame that names an area of work (it names no relation): a `<g class="frame">`."""
+    return dom.group({'class': 'frame', 'data-name': title}, [
+        dom.E('rect', {'x': x, 'y': y, 'width': w, 'height': h, 'rx': '18', 'fill': '#ffffff', 'fill-opacity': FRAME_FILL_OPACITY,
+                       'stroke': '#8d877e', 'stroke-width': '1.6', 'stroke-dasharray': '2 6', 'stroke-linecap': 'round'}),
+        dom.E('text', {'class': 'ftl', 'x': x + 16, 'y': y + 24}, title)])
 
 
 LEGEND_W = 500
 
 
 def legend(lx, ly, kinds, states):
-    """The 'How to read this graph' block: pills for the states in use, the marks, one line per arrow word in use. Returns (lines, height)."""
+    """The 'How to read this graph' block: pills for the states in use, the marks, one line per arrow word in use. Returns
+    ([elements], height): the frame first."""
+    E = dom.E
     lg, y = [], ly + 30
-    lg.append('<text class="lgb" x="%s" y="%s" style="font-size:16px">How to read this graph</text>' % (lx + 16, y))
+    lg.append(E('text', {'class': 'lgb', 'x': lx + 16, 'y': y, 'style': 'font-size:16px'}, 'How to read this graph'))
     y += 28                                                      # no line on which way arrows run: each reads as its label says
     shown = [k for k in ('open', 'closed', 'merged', 'waiting', 'draft') if k in states] or ['open', 'closed', 'merged']
     for i, k in enumerate(shown):
         c = STY[k]
         px = lx + 16 + i * 96
-        lg.append('<rect x="%s" y="%s" width="88" height="30" rx="7" fill="%s" stroke="%s" stroke-width="1.4"%s/>' % (px, y, c['fill'], c['stroke'], ' stroke-dasharray="6 4"' if c.get('dashed') else ''))
-        lg.append('<text class="pill" x="%s" y="%s" text-anchor="middle" style="fill:%s">%s</text>' % (px + 44, y + 19, c['stroke'], c['word']))
+        lg.append(E('rect', {'x': px, 'y': y, 'width': '88', 'height': '30', 'rx': '7', 'fill': c['fill'], 'stroke': c['stroke'],
+                             'stroke-width': '1.4', 'stroke-dasharray': '6 4' if c.get('dashed') else None}))
+        lg.append(E('text', {'class': 'pill', 'x': px + 44, 'y': y + 19, 'text-anchor': 'middle', 'style': 'fill:%s' % c['stroke']}, c['word']))
     y += 50
+
+    def line(parts):
+        """A legend text line: [(text, style or None)]."""
+        el = E('text', {'class': 'lg', 'x': lx + 16, 'y': y})
+        for t, st in parts:
+            if st:
+                el.append(E('tspan', {'style': st}, t, tail=None))
+            else:
+                box_header.add_text(el, t)
+        return el
     if 'prclosed' in states:
-        lg.append('<text class="lg" x="%s" y="%s">Closed pull request, not merged: gray, red stripes, red cross.</text>' % (lx + 16, y))
+        lg.append(line([('Closed pull request, not merged: gray, red stripes, red cross.', None)]))
         y += 20
     if 'handclosed' in states:
-        lg.append('<text class="lg" x="%s" y="%s">Red cross on a closed issue: closed by hand, the work not done.</text>' % (lx + 16, y))
+        lg.append(line([('Red cross on a closed issue: closed by hand, the work not done.', None)]))
         y += 20
-    lg.append('<text class="lg" x="%s" y="%s">Red <tspan style="font-weight:700">new</tspan> corner: added in the latest revision.</text>' % (lx + 16, y))
+    lg.append(line([('Red ', None), ('new', 'font-weight:700'), (' corner: added in the latest revision.', None)]))
     y += 20
-    lg.append('<text class="lg" x="%s" y="%s"><tspan style="font-weight:700">Bold</tspan> lines are claims that hold now (blocks, found, not merged).</text>' % (lx + 16, y))
+    lg.append(line([('Bold', 'font-weight:700'), (' lines are claims that hold now (blocks, found, not merged).', None)]))
     y += 20
-    lg.append('<text class="lg" x="%s" y="%s"><tspan style="text-decoration:line-through">Struck</tspan> lines no longer hold (a block that is over).</text>' % (lx + 16, y))
+    lg.append(line([('Struck', 'text-decoration:line-through'), (' lines no longer hold (a block that is over).', None)]))
     y += 14
     for word in [k for k in EDGE if k in kinds]:
         y += 28
         col, dash, mk = EDGE[word][:3]
-        lg.append('<line x1="%s" y1="%s" x2="%s" y2="%s" stroke="%s" stroke-width="1.9"%s marker-end="url(#%s)"/>' % (lx + 16, y - 4, lx + 62, y - 4, col, ' stroke-dasharray="7 5"' if dash else '', mk))
-        lg.append('<text class="lgb" x="%s" y="%s" style="font-size:12.5px">%s</text>' % (lx + 74, y, esc(word)))
-        lg.append('<text class="lg" x="%s" y="%s" style="font-size:12px">%s</text>' % (lx + 200, y, esc(EDGE[word][4])))
+        lg.append(E('line', {'x1': lx + 16, 'y1': y - 4, 'x2': lx + 62, 'y2': y - 4, 'stroke': col, 'stroke-width': '1.9',
+                             'stroke-dasharray': '7 5' if dash else None, 'marker-end': 'url(#%s)' % mk}))
+        lg.append(E('text', {'class': 'lgb', 'x': lx + 74, 'y': y, 'style': 'font-size:12.5px'}, word))
+        lg.append(E('text', {'class': 'lg', 'x': lx + 200, 'y': y, 'style': 'font-size:12px'}, EDGE[word][4]))
     h = y + 22 - ly
-    return ['<rect x="%s" y="%s" width="%s" height="%s" rx="14" fill="#fbfaf6" stroke="#b9b3a8" stroke-width="1.2"/>' % (lx, ly, LEGEND_W, h)] + lg, h
+    return [E('rect', {'x': lx, 'y': ly, 'width': LEGEND_W, 'height': h, 'rx': '14', 'fill': '#fbfaf6', 'stroke': '#b9b3a8',
+                       'stroke-width': '1.2'})] + lg, h
 
 
 def defs():
-    markers = ''.join(marker_def(mk, col) + '\n' for mk, col in MARKERS)
-    markers += ('<marker id="h-cross" overflow="visible" viewBox="0 0 16 16" refX="8" refY="8" markerWidth="16" markerHeight="16" markerUnits="userSpaceOnUse" orient="auto">'
-                '<path d="M2.5,2.5 L13.5,13.5 M13.5,2.5 L2.5,13.5" stroke="#ff2a2a" stroke-width="3" stroke-linecap="round" fill="none"/></marker>\n')
+    """The <defs> element: every arrowhead marker and the style sheet."""
+    d = dom.E('defs', {}, text='\n')
+    for mk, col in MARKERS:
+        d.append(marker_def(mk, col))
+    d.append(dom.E('marker', {'id': 'h-cross', 'overflow': 'visible', 'viewBox': '0 0 16 16', 'refX': '8', 'refY': '8',
+                              'markerWidth': '16', 'markerHeight': '16', 'markerUnits': 'userSpaceOnUse', 'orient': 'auto'},
+                   children=[dom.E('path', {'d': 'M2.5,2.5 L13.5,13.5 M13.5,2.5 L2.5,13.5', 'stroke': '#ff2a2a', 'stroke-width': '3',
+                                            'stroke-linecap': 'round', 'fill': 'none'}, tail=None)]))
     css = ('.kind{font-size:13.5px;font-weight:700;letter-spacing:.3px}.ttl{font-size:12.5px;fill:%s}.meta{font-size:11px;fill:%s}.mono{font-size:11px;font-family:Menlo,Consolas,monospace;fill:%s}'
            '.note{font-size:11px;font-style:italic;fill:%s}.pill{font-size:10.5px;font-weight:700;letter-spacing:.6px}.lbl{font-size:11.5px;font-weight:600}.ftl{font-size:15px;font-style:italic;fill:#6e6a64;letter-spacing:.4px}'
            '.h1{font-size:30px;font-weight:700;fill:%s}.h2{font-size:15px;fill:%s}.lg{font-size:13px;fill:%s}.lgb{font-size:13px;font-weight:700;fill:%s}') % (INK, INK2, INK, INK2, INK, INK2, INK, INK)
-    return '<defs>\n' + markers + '<style>' + css + '</style>\n</defs>'
+    d.append(dom.E('style', {}, css))
+    return d
 
 
 # ---------------------------------------------------------------- page header: facts as of a commit
 FACTS_REST = 'Dotted frames name an area of work only; the arrows carry the relationships.'
 
 
-def facts(repo, sha=None, branch=None, date=''):
-    """The text of the header's facts line: the head commit of the default branch the facts were read against, as a link to it, and
-    that branch (`Facts as of 1a2b3c4d5 / main.`); a date only when no commit is known (a first picture before its first refresh)."""
+def facts(el, repo, sha=None, branch=None, date=''):
+    """Fill the header's facts line (a text element): the head commit of the default branch the facts were read against, as a link
+    to it, and that branch (`Facts as of 1a2b3c4d5 / main.`); a date only when no commit is known (a first picture before its first
+    refresh)."""
+    for c in list(el):
+        el.remove(c)
     if sha:
         u = 'https://github.com/%s/commit/%s' % (repo, sha)
-        at = '<a href="%s" xlink:href="%s" target="_blank"><tspan style="text-decoration:underline">%s</tspan></a> / %s' % (u, u, sha[:9], esc(branch or ''))
+        el.text = 'Facts as of '
+        a = dom.E('a', {'href': u, dom.HREF: u, 'target': '_blank'}, tail=' / %s. %s' % (branch or '', FACTS_REST),
+                  children=[dom.E('tspan', {'style': 'text-decoration:underline'}, sha[:9], tail=None)])
+        el.append(a)
     else:
-        at = esc(date)
-    return 'Facts as of %s. %s' % (at, FACTS_REST)
+        el.text = 'Facts as of %s. %s' % (date, FACTS_REST)
 
 
-def set_header(text, repo, sha=None, branch=None):
-    """Rewrite the header of an existing diagram: the facts line says the commit and branch (when sha is given); the old line on how to
-    read the arrows (the arrows follow their labels, which need no explanation) goes, and the lines below it move up. The legend's
-    matching lines go too (drop_legend_reading). Returns (text, log)."""
+def set_header(doc, repo, sha=None, branch=None):
+    """Bring the header of an existing diagram up to date: the facts line says the commit and branch (when sha is given); the old
+    line on how to read the arrows (the arrows follow their labels, which need no explanation) goes, and the lines below it move up.
+    The legend's matching lines go too (drop_legend_reading). Returns log lines."""
     log = []
-    lines = text.split('\n')
-    old = [i for i, l in enumerate(lines) if l.startswith('<text class="h2"') and 'Arrows point from the earlier item' in l]
-    for i in old:
-        y = float(re.search(r' y="([\d.]+)"', lines[i]).group(1))
-        del lines[i]
-        for k, l in enumerate(lines):
-            m = re.match(r'(<text class="h2" x="[\d.]+" y=")([\d.]+)(".*)', l)
-            if m and float(m.group(2)) > y:
-                lines[k] = m.group(1) + ('%g' % (float(m.group(2)) - 24)) + m.group(3)
+    h2 = [t for t in doc.root if dom.tag(t) == 'text' and t.get('class') == 'h2']
+    for t in [t for t in h2 if 'Arrows point from the earlier item' in dom.plain(t)]:
+        y = dom.num(t, 'y')
+        doc.root.remove(t)
+        for o in h2:
+            if o is not t and dom.num(o, 'y') > y:
+                o.set('y', '%g' % (dom.num(o, 'y') - 24))
         log.append('header: the line on how to read the arrows removed')
-    for k, l in enumerate(lines):
-        m = re.match(r'(<text class="h2" x="[\d.]+" y="[\d.]+">)Facts as of .*</text>$', l)
-        if m and sha:                                         # no commit known (no refresh yet): the facts line stays as it is
-            new = m.group(1) + facts(repo, sha, branch) + '</text>'
-            if new != l:
-                lines[k] = new
-                log.append('header: facts as of %s / %s' % (sha[:9], branch))
+    for t in doc.root:
+        if dom.tag(t) == 'text' and t.get('class') == 'h2' and dom.plain(t).startswith('Facts as of '):
+            if sha:                                       # no commit known (no refresh yet): the facts line stays as it is
+                before = dom.ET.tostring(t)
+                facts(t, repo, sha, branch)
+                if dom.ET.tostring(t) != before:
+                    log.append('header: facts as of %s / %s' % (sha[:9], branch))
             break
-    text, more = drop_legend_reading('\n'.join(lines))
-    return text, log + more
+    return log + drop_legend_reading(doc)
 
 
 LEGEND_READING = ('Arrows run from the earlier item to the later one;', 'blocked by, supersedes and related may point back.')
 LEGEND_READING_H = 40          # the height those two lines took in the legend (legend() no longer writes them)
 
 
-def drop_legend_reading(text):
+def drop_legend_reading(doc):
     """Remove the legend's two lines on which way arrows run (an older file has them; each arrow reads as its label says): the rest of
-    the legend moves up LEGEND_READING_H and its box gets as much shorter. Returns (text, log)."""
-    lines = text.split('\n')
-    if '<!--legend-->' not in lines or '<!--/legend-->' not in lines:
-        return text, []
-    a, z = lines.index('<!--legend-->'), lines.index('<!--/legend-->')
-    hit = [i for i in range(a, z) if any(r in lines[i] for r in LEGEND_READING)]
+    the legend moves up LEGEND_READING_H and its box gets as much shorter. Returns log lines."""
+    g = doc.legend_g
+    if g is None:
+        return []
+    kids = list(g)
+    hit = [i for i, el in enumerate(kids) if any(r in dom.plain(el) for r in LEGEND_READING)]
     if not hit:
-        return text, []
-    last = max(hit)
-    up = lambda ln: re.sub(r'\b(y|y1|y2)="(-?[\d.]+)"', lambda m: '%s="%s"' % (m.group(1), fmt(float(m.group(2)) - LEGEND_READING_H)), ln)
-    for i in range(last + 1, z):
-        lines[i] = up(lines[i])
-    box = next((i for i in range(a, z) if lines[i].startswith('<rect ')), None)
+        return []
+    for el in kids[max(hit) + 1:]:
+        dom.shift(el, 0, -LEGEND_READING_H)
+    box = next((el for el in kids if dom.tag(el) == 'rect'), None)
     if box is not None:
-        lines[box] = re.sub(r'height="([\d.]+)"', lambda m: 'height="%s"' % fmt(float(m.group(1)) - LEGEND_READING_H), lines[box], count=1)
-    for i in sorted(hit, reverse=True):
-        del lines[i]
-    return '\n'.join(lines), ['legend: the lines on which way arrows run removed']
+        box.set('height', fmt(dom.num(box, 'height') - LEGEND_READING_H))
+    for i in hit:
+        g.remove(kids[i])
+    return ['legend: the lines on which way arrows run removed']

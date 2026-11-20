@@ -357,17 +357,17 @@ def _day(s):
         return None
 
 
-def review(text):
+def review(doc):
     """[{'check', 'from', 'to', 'kind', 'message'}] for the arrows a person should look at again (see the module text)."""
-    import draw, model, svgmeta
-    meta = svgmeta.read(text) or {}
+    import dom, draw, svgmeta
+    meta = svgmeta.read(doc) or {}
     done = {(x.get('from'), x.get('to'), x.get('check')) for x in meta.get('accepted', [])}
-    bx = svgmeta.boxes(text)
+    bx = svgmeta.boxes(doc)
     arrows = []
-    for ln in text.split('\n'):
-        at = svgmeta.is_arrow(ln) and svgmeta.arrow_of(ln)
+    for p in doc.arrows():
+        at = dom.key(p)
         if at:
-            pts = model.arrow_points(ln)
+            pts = dom.points(p)
             arrows.append((at, sum(abs(x2 - x1) + abs(y2 - y1) for (x1, y1), (x2, y2) in zip(pts, pts[1:]))))
     if not arrows:
         return []
@@ -434,18 +434,17 @@ def _dense(pts, step=10.0):
     return out + [pts[-1]]
 
 
-def far_low(text):
+def far_low(doc):
     """[(a, b, kind, why)] for every drawn low-importance arrow (LOW_KINDS) whose tail is closed or merged and whose path goes too far:
     longer than FAR_FACTOR times the median arrow, or through a frame that holds neither of its boxes. Such an arrow is not drawn: the
     reader gains little from it and pays with crossings across the picture. `rules.py prune` and build.py move it to "nopath"."""
-    import model, route, svgmeta
-    sc, info = model.read(text)
-    bx = svgmeta.boxes(text)
+    import dom, model, svgmeta
+    sc, _ = model.read(doc)
+    bx = svgmeta.boxes(doc)
     arrows = []
-    for ln in info['lines']:
-        at = svgmeta.is_arrow(ln) and svgmeta.arrow_of(ln)
+    for p, pts in zip(doc.arrows(), sc.arrows):
+        at = dom.key(p)
         if at:
-            pts = model.arrow_points(ln)
             arrows.append((at, pts, sum(abs(x2 - x1) + abs(y2 - y1) for (x1, y1), (x2, y2) in zip(pts, pts[1:]))))
     if not arrows:
         return []
@@ -475,8 +474,8 @@ def main():
     if len(a) < 2:
         sys.exit(__doc__)
     cmd, path = a[0], a[1]
-    text = open(path, encoding='utf-8').read()
-    import svgmeta
+    import dom, svgmeta
+    doc = dom.load(path)
     if cmd == 'frame':
         if len(a) != 5 or a[3] != '--arrows':
             sys.exit(__doc__)
@@ -487,8 +486,8 @@ def main():
             if not m:
                 sys.exit('arrow %r: write A>B:kind' % part)
             arrows.append((int(m.group(1)), int(m.group(2)), m.group(3)))
-        frames = {n: v['frame'] for n, v in svgmeta.boxes(text).items()}
-        f, table, why = frame_for(num, arrows, frames, (svgmeta.read(text) or {}).get('roots', ()))
+        frames = {n: v['frame'] for n, v in svgmeta.boxes(doc).items()}
+        f, table, why = frame_for(num, arrows, frames, (svgmeta.read(doc) or {}).get('roots', ()))
         print('frame: %s  (%s)' % (repr(f) if f else 'outside every frame', why))
         for fr, s, c, low in table:
             print('  %-60s importance %d, %d arrow(s), lowest neighbour #%d' % ((fr or '(no frame)')[:60], s, c, low))
@@ -496,36 +495,37 @@ def main():
     elif cmd == 'closed':
         if len(a) != 5 or a[3] not in ('hand', 'done'):
             sys.exit(__doc__)
-        meta = svgmeta.read(text)
+        meta = svgmeta.read(doc)
         if meta is None:
             sys.exit('%s has no metadata block: run svgmeta.py migrate first' % path)
         n = int(a[2].lstrip('#'))
         meta['closed'] = [x for x in meta.get('closed', []) if x['num'] != n] + [
             {'num': n, 'verdict': a[3], 'reason': a[4], 'date': datetime.date.today().isoformat()}]
-        open(path, 'w', encoding='utf-8').write(svgmeta.write(text, meta))
+        svgmeta.write(doc, meta)
+        doc.write(path)
         print('updated %s: #%d closed %s (run refresh_meta.py --apply to draw it)' % (path, n, 'by hand' if a[3] == 'hand' else 'with the work done'))
     elif cmd == 'prune':
-        meta = svgmeta.read(text)
+        meta = svgmeta.read(doc)
         if meta is None:
             sys.exit('%s has no metadata block: run svgmeta.py migrate first' % path)
-        found = far_low(text)
+        found = far_low(doc)
         for a2, b2, kind, why in found:
-            text = svgmeta.drop(text, a2, b2, 'low importance, from closed work, and too far to draw: %s' % why)
+            svgmeta.drop(doc, a2, b2, 'low importance, from closed work, and too far to draw: %s' % why)
             print('dropped #%d %s #%d: %s' % (a2, kind, b2, why))
-        meta = svgmeta.read(text)
+        meta = svgmeta.read(doc)
         meta['accepted'] = [x for x in meta.get('accepted', []) if (x['from'], x['to']) not in {(f[0], f[1]) for f in found}]
-        text = svgmeta.write(text, meta)
-        open(path, 'w', encoding='utf-8').write(text)
+        svgmeta.write(doc, meta)
+        doc.write(path)
         print('%d arrows dropped (kept in "nopath")' % len(found))
     elif cmd == 'review':
-        fs = review(text)
+        fs = review(doc)
         for f in fs:
             print('ASK %s: %s' % (f['check'], f['message']))
         print('%d review findings' % len(fs))
     elif cmd == 'accept':
         if len(a) != 6:
             sys.exit(__doc__)
-        meta = svgmeta.read(text)
+        meta = svgmeta.read(doc)
         if meta is None:
             sys.exit('%s has no metadata block: run svgmeta.py migrate first' % path)
         fa, fb, check, reason = int(a[2].lstrip('#')), int(a[3].lstrip('#')), a[4], a[5]
@@ -533,7 +533,8 @@ def main():
             sys.exit('CHECK is stale-far, number-order, supersedes-missing or duplicate-missing')
         acc = [x for x in meta.get('accepted', []) if (x['from'], x['to'], x['check']) != (fa, fb, check)]
         meta['accepted'] = acc + [{'from': fa, 'to': fb, 'check': check, 'reason': reason, 'date': datetime.date.today().isoformat()}]
-        open(path, 'w', encoding='utf-8').write(svgmeta.write(text, meta))
+        svgmeta.write(doc, meta)
+        doc.write(path)
         print('updated %s' % path)
     else:
         sys.exit(__doc__)

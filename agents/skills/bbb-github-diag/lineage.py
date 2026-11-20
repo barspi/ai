@@ -13,23 +13,23 @@ usage: lineage.py OLD.svg NEW.svg [--add N[,N...]] [--answers FILE] [--keep-new]
    run stops (exit 3) and writes no diagram. The answers come back in one file (--answers, the format of revise.py: arrows, boxes,
    skip, ack, and "add": candidates to draw), so a model is asked at most once per revision. Placement is never a judgment: frame
    and place come from the arrows (rules.frame_for, rules.near_for, add_nodes.py).
-3. the work, in this process, on the text in memory: new revision (new_revision.make), refresh (refresh_meta.apply_live), the new boxes
-   and their arrows (add_nodes.add), the relations their texts state (relate.missing), the records and the metadata block, grey
-   blocked-by arrows. The file is written once.
-4. check_diag.py on the file written, in this process.
-5. the report: what changed, PROBLEM lines, the checker's counts, and the seconds of every step, GitHub call, routing and the
-   parses of the SVG text, plus the time the answers took (from the questions file to the answers file).
+3. the work, in this process, on the diagram in memory: the old file is parsed ONCE into a DOM (dom.py) and every step changes its
+   elements and attributes: new revision (new_revision.make), refresh (refresh_meta.apply_live), the new boxes and their arrows
+   (add_nodes.add), the relations their texts state (relate.missing), the records and the metadata block, grey blocked-by arrows.
+   The file is written once.
+4. check_diag.check on the document in memory (and on the old one, for the `new` pills).
+5. the report: what changed, PROBLEM lines, the checker's counts, and the seconds of every step, GitHub call and routing, the
+   number of times a file was parsed, plus the time the answers took (from the questions file to the answers file).
 Exit 0 when nothing needs a judgment and the checker has no FAIL; 3 with open judgments (no diagram written); 1 with FAILs.
 """
-import argparse, contextlib, io, json, os, re, runpy, sys, tempfile, time
+import argparse, contextlib, copy, io, json, os, re, sys, tempfile, time
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import collapse, model, svgmeta
+import dom, model, svgmeta
 
 T0 = time.perf_counter()
 STEPS = []                  # (step, seconds)
-PARSES = {}                 # 'module.function' -> [calls, seconds]: how often the SVG text is parsed again
 ROUTE_TOP = 8               # the arrows that cost the router most, listed in the report
 
 
@@ -38,26 +38,6 @@ def step(name):
     t = time.perf_counter()
     yield
     STEPS.append((name, time.perf_counter() - t))
-
-
-def _count(mod, fn):
-    """Count the calls and the seconds of mod.fn (a parse of the SVG text) for the report."""
-    orig = getattr(mod, fn)
-    key = '%s.%s' % (mod.__name__, fn)
-    PARSES[key] = [0, 0.0]
-
-    def wrapped(*a, **k):
-        t = time.perf_counter()
-        try:
-            return orig(*a, **k)
-        finally:
-            PARSES[key][0] += 1
-            PARSES[key][1] += time.perf_counter() - t
-    setattr(mod, fn, wrapped)
-
-
-for _m, _f in ((collapse, 'parse'), (model, 'read'), (svgmeta, 'read'), (svgmeta, 'boxes')):
-    _count(_m, _f)
 
 
 def quiet(fn, *a, **k):
@@ -100,18 +80,19 @@ def main():
     if os.path.exists(o.new):
         sys.exit('%s exists: a revision is never overwritten (give a new name)' % o.new)
 
-    with step('read the old diagram'):
-        old_text = open(o.old, encoding='utf-8').read()
+    with step('read the old diagram (parsed once into a DOM)'):
+        old = dom.load(o.old)
+        doc = old.copy()                                          # the new revision; old stays as it was (the checker's pills)
     with step('new revision (pills, page scripts, header)'):
-        text, log_rev = new_revision.make(old_text, o.keep_new)
-    link = re.search(r'https://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+', text)
+        log_rev = new_revision.make(doc, o.keep_new)
+    link = next((m for m in (re.match(r'https://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+$', h or '') for h in doc.links()) if m), None)
     if not (o.repo or link):
         sys.exit('%s holds no GitHub issue or PR link: give the repository with --repo OWNER/NAME' % o.old)
     repo = o.repo or link.group(1)
     owner, name = repo.split('/')
 
     with step('the start paths of the arrows (the never-crazier test compares with them)'):
-        model.start_paths(text)
+        model.start_paths(doc)
     with step('GitHub evidence'):
         if os.path.exists(ev_path) and not o.refresh:
             ev = evidence.load(json.load(open(ev_path)))
@@ -122,23 +103,23 @@ def main():
                     ev['records'][n], ev['texts'][n] = rec, tx
                 ev['gh'] = ev.get('gh', []) + [list(c) for c in refresh_meta.GH_CALLS]
         else:
-            ev = evidence.load(evidence.gather(repo, text, adds, run_start))
+            ev = evidence.load(evidence.gather(repo, doc, adds, run_start))
             ev_from = 'GitHub'
             json.dump({**ev, 'records': {str(k): v for k, v in ev['records'].items()},
                        'texts': {str(k): v for k, v in ev['texts'].items()}}, open(ev_path, 'w'))
     live, texts, touched = ev['records'], ev['texts'], ev['touched']
-    boxes = sorted({int(x) for x in re.findall(r'<g id="n(\d+)"', text)})
+    boxes = sorted(doc.boxes())
     adds = [n for n in adds if n not in boxes]
 
     with step('rules on the texts (close verdicts, replaced by, duplicates)'):
-        meta0 = svgmeta.read(text) or {}
+        meta0 = svgmeta.read(doc) or {}
         decided = {x['num']: x for x in (meta0.get('closed') or [])}
         refresh_meta.enrich(live, texts, decided, [n for n in boxes if n in texts])
-        old0 = {n: r['github'] for n, r in svgmeta.boxes(text).items() if r.get('github')}
+        old0 = {n: r['github'] for n, r in svgmeta.boxes(doc).items() if r.get('github')}
 
     with step('refresh: states, notes, header, GitHub relations (in memory)'):
-        (text, log_ref, rep), printed = quiet(refresh_meta.apply_live, text, {n: live[n] for n in boxes}, texts, touched, old0,
-                                              ev['head'], repo)
+        (log_ref, rep), printed = quiet(refresh_meta.apply_live, doc, {n: live[n] for n in boxes}, texts, touched, old0,
+                                        ev['head'], repo)
         rep += [ln[len('PROBLEM'):].strip(' :') for ln in printed if ln.startswith('PROBLEM')]
 
     with step('judgments: the spec of the added items'):
@@ -163,7 +144,7 @@ def main():
         with step('add boxes and arrows (place, push, route, labels)'):
             records = {str(n): live[n] for n in adds if n in live}
             try:
-                text, printed = quiet(add_nodes.add, text, spec, records, o.new)
+                _, printed = quiet(add_nodes.add, doc, spec, records, o.new)
             except SystemExit as e:
                 sys.exit('add_nodes.add stopped: %s' % e)
             problems += [ln[len('PROBLEM'):].strip(' :') for ln in printed if ln.startswith('PROBLEM')]
@@ -173,41 +154,31 @@ def main():
             done += [ln for ln in printed if ln.startswith(('PUSH', 'frame "', 'routed again'))]
         with step('relations the texts state, with the new boxes in place'):
             nums = [n for n in adds + touched if n in live]
-            want, rrep = relate.missing(text, live, nums, {n: texts[n] for n in nums if n in texts}, repo)
+            want, rrep = relate.missing(doc, live, nums, {n: texts[n] for n in nums if n in texts}, repo)
             if want:
-                text, printed = quiet(add_nodes.add, text, {'repo': repo, 'boxes': [],
-                                                            'arrows': [{'from': a, 'to': b, 'kind': k} for a, b, k in want]})
+                _, printed = quiet(add_nodes.add, doc, {'repo': repo, 'boxes': [],
+                                                        'arrows': [{'from': a, 'to': b, 'kind': k} for a, b, k in want]})
                 problems += [ln[len('PROBLEM'):].strip(' :') for ln in printed if ln.startswith('PROBLEM')]
                 done += ['arrow drawn: #%d %s #%d (from a text, the new box in place)' % (a, k, b) for a, b, k in want]
             problems += [x for x in rrep if not x.startswith('drawn from the text: ') and not any(a in x for a in answers.get('ack', []))]
 
     with step('records, metadata block, grey blocked-by arrows'):
-        allboxes = sorted({int(x) for x in re.findall(r'<g id="n(\d+)"', text)})
-        for n in allboxes:
+        for n in sorted(doc.boxes()):
             if n in live and not live[n].get('missing'):
-                text = svgmeta.set_box(text, n, github=live[n])
-        meta = svgmeta.read(text)
+                svgmeta.set_box(doc, n, github=live[n])
+        meta = svgmeta.read(doc)
         if meta is not None:
             meta['lastRun'] = ev['run_start']
             if ev.get('head'):
                 meta['asOf'] = ev['head']
-            text = svgmeta.write(text, meta)
-        text, grey = svg_state.grey_resolved(text)
+            svgmeta.write(doc, meta)
+        grey = svg_state.grey_resolved(doc)
     with step('write the new diagram (once)'):
-        open(o.new, 'w', encoding='utf-8').write(text)
+        doc.write(o.new)
 
-    with step('check_diag.py (in this process)'):
-        argv = sys.argv
-        sys.argv = ['check_diag.py', o.new, o.old] + (['--keep-new'] if o.keep_new else [])
-        buf = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(buf):
-                runpy.run_path(os.path.join(HERE, 'check_diag.py'), run_name='__main__')
-        except SystemExit:
-            pass
-        finally:
-            sys.argv = argv
-        chk = buf.getvalue().splitlines()
+    with step('check_diag.check (on the document in memory)'):
+        import check_diag
+        chk, _, _ = check_diag.check(doc, old, o.keep_new)
     fails = [ln for ln in chk if ln.startswith('FAIL ')]
     counts = {k: int(ln.split()[1]) for ln in chk for k in ('WARNS', 'FAILS') if ln.startswith(k + ' ')}
     report(o, ev, ev_from, log_rev, log_ref, done, problems, [], (fails, counts, grey), llm, rep_path, wrote=True)
@@ -251,8 +222,7 @@ def report(o, ev, ev_from, log_rev, log_ref, done, problems, open_q, check, llm,
     for (a, b), (n, secs) in sorted(model.ROUTE_TIME.items(), key=lambda kv: -kv[1][1])[:ROUTE_TOP]:
         p('  %7.2f      #%d -> #%d: %d route calls' % (secs, a, b, n))
     p('  %7.2f    frame inflations: %d' % (frames.STATS['inflate_secs'], frames.STATS['inflate']))
-    for k, (n, secs) in sorted(PARSES.items()):
-        p('  %7.2f    parses of the SVG text: %s x%d' % (secs, k, n))
+    p('           files parsed: %d (the old diagram, once)' % dom.PARSES['n'])
     p('  %7.2f  total in this process' % total)
     if llm is not None:
         p('  %7.2f  the answers (from the questions file to the answers file: the model or the person)' % llm)

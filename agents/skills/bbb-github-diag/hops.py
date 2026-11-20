@@ -2,7 +2,7 @@
 """Jump arcs: where a horizontal arrow crosses a vertical arrow, the horizontal one hops over it.
 
 As a command:   hops.py IN.svg OUT.svg        (OUT may be IN)   prints how many arcs it added and how many stale ones it removed.
-As a module:    hops.add_hops(svg_text) -> (svg_text, added, removed)
+As a module:    hops.add_hops(doc) -> (added, removed)          (doc: dom.Doc, changed in place)
 
 add_nodes.py and collapse.py call it by themselves after they write arrows, so a revision needs no separate hops step. Run the command
 only on a diagram whose arrows were edited by hand.
@@ -11,10 +11,11 @@ A path is `M x,y L x,y ...`, possibly with arcs `A7 7 0 0 1 x,y` already in it (
 hops over nothing, because the arrow it hopped was moved, is removed). For every plain crossing of a horizontal run of path A with a
 vertical run of path B (B is any arrow), A gets a 14px arc over B, drawn above the line (the skill rule: the horizontal arrow hops).
 A crossing closer than 12px to the end of a run is not a crossing (it is a bend or a touching end) and is skipped. Two verticals closer
-than 20px get one arc, not two. Only arrows are read: a `<path d="M ..." ... marker-end=...>` on one line, as add_nodes.py and the
-sample generator write them.
+than 20px get one arc, not two. Only the arrows layer is read; a path's d attribute is parsed and set (dom.py).
 """
-import re, sys
+import os, re, sys, tempfile
+sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 R = 7.0
 
@@ -24,7 +25,7 @@ def fmt(v):
 
 
 def parse(d):
-    """-> list of ('M'|'L'|'A', (x, y), arc numbers or None) with arcs kept as they are."""
+    """A path's d attribute -> list of ('M'|'L'|'A', (x, y), arc numbers or None) with arcs kept as they are."""
     out = []
     for m in re.finditer(r'([MLA])\s*((?:-?[\d.]+[ ,]*)+)', d):
         nums = [float(v) for v in re.findall(r'-?[\d.]+', m.group(2))]
@@ -35,22 +36,20 @@ def parse(d):
     return out
 
 
-def is_arrow(ln):
-    return ln.startswith('<path d="M') and 'marker-end' in ln
-
-
-def add_hops(text, marks=True):
+def add_hops(doc, marks=True):
     """Repeat until nothing changes (an arrow that had an arc removed can have a new crossing right after it). Then, unless marks is
-    False, xmarks.redo() (that adds lines: a caller that keeps line numbers across the call passes marks=False)."""
+    False, xmarks.redo(). Returns (added, removed)."""
     total_added = total_removed = 0
     for _ in range(5):
-        text, added, removed = _once(text)
+        added, removed = _once(doc)
         total_added += added
         total_removed += removed
         if not added and not removed:
             break
-    import xmarks                                  # the red crosses go on top of the boxes again (xmarks.py)
-    return (xmarks.redo(text) if marks else text), total_added, total_removed
+    if marks:
+        import xmarks                              # the red crosses go on top of the boxes again (xmarks.py)
+        xmarks.redo(doc)
+    return total_added, total_removed
 
 
 def unparse(seg):
@@ -79,21 +78,17 @@ def merge_runs(seg):
     return out + seg[-1:]
 
 
-def _once(text):
-    lines = text.split('\n')
-    for k, ln in enumerate(lines):                # first, the points left by arcs removed earlier
-        if is_arrow(ln):
-            d = ln.split('"')[1]
-            seg = parse(d)
-            if len(seg) > 2:
-                m = merge_runs(seg)
-                if len(m) < len(seg):
-                    lines[k] = ln.replace('d="%s"' % d, 'd="%s"' % unparse(m), 1)
+def _once(doc):
+    paths = doc.arrows()
+    for p in paths:                            # first, the points left by arcs removed earlier
+        seg = parse(p.get('d', ''))
+        if len(seg) > 2:
+            m = merge_runs(seg)
+            if len(m) < len(seg):
+                p.set('d', unparse(m))
     verts, horiz = [], []                      # vertical and horizontal runs of every arrow
-    for k, ln in enumerate(lines):
-        if not is_arrow(ln):
-            continue
-        seg = parse(ln.split('"')[1])
+    for k, p in enumerate(paths):
+        seg = parse(p.get('d', ''))
         for a, b in zip(seg, seg[1:]):
             if b[0] != 'L':
                 continue
@@ -113,11 +108,10 @@ def _once(text):
         return False
 
     removed = added = 0
-    for k, ln in enumerate(lines):
-        if not is_arrow(ln):
+    for k, p in enumerate(paths):
+        seg = parse(p.get('d', ''))
+        if not seg:
             continue
-        d = ln.split('"')[1]
-        seg = parse(d)
         new = ['M%s,%s' % (fmt(seg[0][1][0]), fmt(seg[0][1][1]))]
         changed = False
         for a, b in zip(seg, seg[1:]):
@@ -148,13 +142,15 @@ def _once(text):
                     changed = True
             new.append('L%s,%s' % (fmt(bx), fmt(by)))
         if changed:
-            lines[k] = ln.replace('d="%s"' % d, 'd="%s"' % ' '.join(new), 1)
-    return '\n'.join(lines), added, removed
+            p.set('d', ' '.join(new))
+    return added, removed
 
 
 if __name__ == '__main__':
     if len(sys.argv) != 3:
         sys.exit(__doc__)
-    out, n_added, n_removed = add_hops(open(sys.argv[1], encoding='utf-8').read())
-    open(sys.argv[2], 'w', encoding='utf-8').write(out)
+    import dom
+    d = dom.load(sys.argv[1])
+    n_added, n_removed = add_hops(d)
+    d.write(sys.argv[2])
     print('hops added:', n_added, 'stale arcs removed:', n_removed)

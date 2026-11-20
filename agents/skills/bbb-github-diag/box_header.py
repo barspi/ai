@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The first line of a box (kind tag, number link, assignee or author) in ONE place.
+"""The first line of a box (kind tag, number link, assignee or author) in ONE place, as elements of the document (dom.py).
 
 The line is ONE `<text class="kind">` that flows left to right with plain spaces. There is no x or y on its parts, so a longer
 tag or name pushes the rest and nothing has to be moved by hand:
@@ -9,9 +9,10 @@ tag or name pushes the rest and nothing has to be moved by hand:
   pull request PR #122 by alice                   no arrow
   not assigned the login is `?`
   label mark   (mark) ISSUE #130 -> alice        a GitHub label the chart's metadata lists in "label_marks" (e.g. {"label": "x",
-               "letter": "x", "fill": "#2e7d32"}): a 13px round pill with a white letter, drawn before the tag (and before the
-               umbrella emoji). The tag sits in GAP_OPEN, a tspan with dx (honoured by browsers and rsvg alike), to make room;
-               the pill is a `<rect class="mark">` and a `<text class="mark">` just before the kind text. svg_state.py adds and removes it at each refresh.
+               "letter": "x", "fill": "#2e7d32"}): a round pill with a white letter, drawn before the tag (and before the
+               umbrella emoji). The tag sits in a tspan with dx (MARK_DX; honoured by browsers and rsvg alike), to make room;
+               the pill is a `<rect class="mark">` and a `<text class="mark">` just before the kind text. svg_state.py adds and
+               removes it at each refresh.
 
   <text class="kind" x=".." y=".." style="fill:#..">ISSUE <a>#120</a> <tspan ARROW>&#8594;</tspan> <tspan NAME>alice</tspan></text>
 
@@ -19,27 +20,19 @@ A tspan sets letter-spacing:0 so the 0.3px spacing of the `.kind` class is not i
 The line must end before the pill (6px) and before the red cross (12px). When it does not, the arrow and the name go on a
 second `<text class="kind">` 13px lower (never truncated, never smaller than 11.5px).
 
-usage as a module:  header(...), kind_of(box_markup), who_of(box_markup), set_who(box_markup, label), refit(box_markup),
-                    text_width(inner), restyle(svg)
-usage as a command: box_header.py restyle IN.svg OUT.svg     converts boxes and pop-ups drawn the old way (kind + 5-point arrow
-                                                             polyline + separate name text, tag UMBRELLA) to this form. OUT may be IN.
-                    Run it once on a revision that was drawn the old way. On a file already in this form it changes nothing.
+usage: header(...) -> [text elements], kind_of(box), who_of(box), set_who(box, label), refit(box), set_mark(box, want),
+       text_width(kind text element). A box is its <g id="nN"> element (or a pop-up's <g>).
 """
-import html, re, sys
-
+import copy, os, re, sys, tempfile
+import xml.etree.ElementTree as ET
+sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fonts import load
+import dom
 
 EMOJI = '☂️'
 MARK_D = 19.5                      # the mark's diameter; its letter is MARK_D - 4.5 px
-MARK_DX = MARK_D + 5
-GAP_OPEN = '<tspan dx="%g">' % MARK_DX   # room for a label mark: the tag (and umbrella) shifted right inside this tspan
-GAP_RE = re.compile(r'<tspan dx="([\d.]+)">')   # any size: a chart drawn with an older MARK_D is still read
-
-
-def gap_of(inner):
-    """The GAP_OPEN tspan a kind text starts with (any dx), or ''."""
-    m = GAP_RE.match(inner)
-    return m.group(0) if m else ''
+MARK_DX = MARK_D + 5               # room for a label mark: the tag (and umbrella) shifted right by this inside a tspan
 ARROW = '→'
 KIND_PX, KIND_SPACING = 13.5, 0.3
 UMBRELLA_PX = 16.9                 # 25% over the tag
@@ -47,82 +40,147 @@ ARROW_PX = 15
 NAME_PX = 11.5
 ARROW_STYLE = 'font-size:%gpx;letter-spacing:0' % ARROW_PX
 NAME_STYLE = 'font-size:%gpx;font-weight:600;letter-spacing:0' % NAME_PX
-UMB_OPEN = '<tspan style="font-size:%gpx">%s</tspan>' % (UMBRELLA_PX, EMOJI)
+UMB_STYLE = 'font-size:%gpx' % UMBRELLA_PX
 EMOJI_EM, ARROW_EM = 1.02, 1.0     # advance in ems of the emoji and the arrow glyph (font dependent; measured in a browser)
 
-KIND_TEXT = re.compile(r'<text class="kind" x="([\d.]+)" y="([\d.]+)" style="fill:(#[0-9a-f]{6})">(.*?)</text>', re.S)
-NAME_TSPAN = re.compile(r'<tspan style="%s">(.*?)</tspan>' % re.escape(NAME_STYLE), re.S)
-OLD = re.compile(
-    r'<text class="kind" x="([\d.]+)" y="([\d.]+)" style="fill:(#[0-9a-f]{6})">(ISSUE|UMBRELLA|PR) (<a [^>]*>.*?</a>)</text>'
-    r'(?:\n<polyline points="[^"]*" fill="none" stroke="#[0-9a-f]{6}" stroke-width="1.3"[^>]*/>)?'
-    r'(?:\n<text class="meta" x="([\d.]+)" y="([\d.]+)" style="fill:#[0-9a-f]{6};font-size:([\d.]+)px;font-weight:600">([^<]*)</text>)?', re.S)
+
+def add_text(el, s):
+    """Append text after the last child of el (or to its text when it has none)."""
+    kids = list(el)
+    if kids:
+        kids[-1].tail = (kids[-1].tail or '') + s
+    else:
+        el.text = (el.text or '') + s
 
 
-def tag(kind, umbrella=False, gap=False):
-    """`ISSUE `, `PR `, or the umbrella emoji and `ISSUE ` (an umbrella is an ISSUE); shifted right in GAP_OPEN when the box has a label mark."""
-    t = (UMB_OPEN + ' ISSUE ') if umbrella else kind + ' '
-    return (GAP_OPEN + t.rstrip(' ') + '</tspan> ') if gap else t      # the space outside: a renderer drops it at a tspan's end
+def _start(el, kind, umbrella, gap):
+    """Put the tag at the start of the kind text el (in a gap tspan when the box has a label mark), followed by a space."""
+    host = el
+    if gap:
+        host = dom.E('tspan', {'dx': '%g' % MARK_DX}, tail=' ')   # the space outside: a renderer drops it at a tspan's end
+        el.append(host)
+    if umbrella:
+        host.append(dom.E('tspan', {'style': UMB_STYLE}, EMOJI, tail=' ISSUE'))
+    else:
+        host.text = kind
+    if not gap:
+        add_text(el, ' ')
 
 
-MARK = re.compile(r'<rect class="mark"[^>]*/>\n<text class="mark"[^>]*>.*?</text>\n')
+def _tail(el, who, pr, with_arrow=True):
+    """Append the arrow and the name (or, for a pull request, `by login`) to a kind text."""
+    if who is None:
+        return
+    if not pr and with_arrow:
+        el.append(dom.E('tspan', {'style': ARROW_STYLE}, ARROW, tail=' '))
+    el.append(dom.E('tspan', {'style': NAME_STYLE}, who, tail=None))
 
 
 def mark(x, y, fill, letter, label=''):
-    """The label mark of a kind text at (x, y): a round pill and its white letter, centred in the room GAP_OPEN leaves. The label
-    name is a <title> of the letter: a tooltip, and part of the box's text, so the find box (find-box.js) matches it."""
+    """The label mark of a kind text at (x, y): a round pill and its white letter, centred in the room the gap tspan leaves. The
+    label name is a <title> of the letter: a tooltip, and part of the box's text, so the find box matches it. Returns [rect, text]."""
     x, y, r = float(x), float(y), MARK_D / 2
     cy = y - 5                                                    # the middle of the 13.5px capitals
-    title = '<title>label: %s</title>' % html.escape(label) if label else ''
-    return ('<rect class="mark" x="%g" y="%g" width="%g" height="%g" rx="%g" fill="%s"/>'
-            '\n<text class="mark" x="%g" y="%g" text-anchor="middle" style="fill:#ffffff;font:700 %gpx Georgia,serif">%s%s</text>\n'
-            % (round(x, 1), round(cy - r, 2), MARK_D, MARK_D, r, fill, round(x + r, 2), round(cy + (MARK_D - 4.5) * 0.35, 1),
-               MARK_D - 4.5, letter, title))
+    rect = dom.E('rect', {'class': 'mark', 'x': '%g' % round(x, 1), 'y': '%g' % round(cy - r, 2), 'width': '%g' % MARK_D,
+                          'height': '%g' % MARK_D, 'rx': '%g' % r, 'fill': fill})
+    t = dom.E('text', {'class': 'mark', 'x': '%g' % round(x + r, 2), 'y': '%g' % round(cy + (MARK_D - 4.5) * 0.35, 1),
+                       'text-anchor': 'middle', 'style': 'fill:#ffffff;font:700 %gpx Georgia,serif' % (MARK_D - 4.5)}, letter)
+    if label:
+        t.append(dom.E('title', {}, 'label: %s' % label, tail=None))
+    return [rect, t]
 
 
-def set_mark(markup, want):
-    """Put the wanted mark (a dict with letter and fill, or None) on the box's first line, or take it off. Returns (markup, changed)."""
-    m = KIND_TEXT.search(markup)
-    if not m:
-        return markup, False
-    x, y, inner = m.group(1), m.group(2), m.group(4)
-    g = gap_of(inner)
-    has, old = bool(g), MARK.search(markup, 0, m.start() + 1)
-    new = mark(x, y, want['fill'], want['letter'], want.get('label', '')) if want else ''
-    if has == bool(want) and (old.group(0) if old else '') == new and (not g or g == GAP_OPEN):
-        return markup, False
-    body = GAP_OPEN + inner[len(g):] if want and has else inner
-    if want and not has:                                          # the tag (up to the number link) goes into the shifted tspan
-        i = inner.index('<a ')
-        body = GAP_OPEN + inner[:i].rstrip(' ') + '</tspan> ' + inner[i:]
-    elif has and not want:
-        core = inner[len(g):]
-        j = core.rindex('</tspan>', 0, core.index('<a '))
-        body = core[:j] + core[j + len('</tspan>'):]
-    kind = markup[m.start():m.start(4)] + body + markup[m.end(4):m.end()]
-    pre = markup[:m.start()]
-    if old:
-        pre = pre[:old.start()] + pre[old.end():]
-    return pre + new + kind + markup[m.end():], True
+def kind_texts(box):
+    """The kind text elements of a box, in order."""
+    return [t for t in box if dom.tag(t) == 'text' and t.get('class') == 'kind']
 
 
-def _tail(who, pr, with_arrow=True):
-    if who is None:
-        return ''
-    name = '<tspan style="%s">%s</tspan>' % (NAME_STYLE, who)
-    return name if pr else ('<tspan style="%s">%s</tspan> ' % (ARROW_STYLE, ARROW) if with_arrow else '') + name
+def _gap(t):
+    """The gap tspan a kind text starts with (any dx), or None."""
+    kids = list(t)
+    return kids[0] if kids and dom.tag(kids[0]) == 'tspan' and kids[0].get('dx') and not (t.text or '').strip() else None
 
 
-def text_width(inner):
-    """Estimated width in px of the inner markup of a kind text (links, tspans with their own size and spacing)."""
-    inner = re.sub(r'<title>.*?</title>', '', inner, flags=re.S)
-    g = GAP_RE.match(inner)
-    w = float(g.group(1)) if g else 0.0
-    for m in re.finditer(r'<tspan style="([^"]*)">(.*?)</tspan>|([^<]+)|<[^>]+>', inner, re.S):
-        style, txt = (m.group(1), m.group(2)) if m.group(1) is not None else ('', m.group(3) or '')
-        txt = html.unescape(re.sub(r'<[^>]+>', '', txt))
-        size = float((re.search(r'font-size:([\d.]+)px', style) or [0, KIND_PX])[1])
-        sp = float((re.search(r'letter-spacing:([\d.]+)', style) or [0, KIND_SPACING])[1])
-        bold = int((re.search(r'font-weight:(\d+)', style) or [0, 700])[1]) >= 600
+def _same(a, b):
+    return len(a) == len(b) and all(ET.tostring(x) == ET.tostring(y) for x, y in zip(a, b))
+
+
+def set_mark(box, want):
+    """Put the wanted mark (a dict with letter and fill, or None) on the box's first line, or take it off. Returns changed."""
+    kt = kind_texts(box)
+    if not kt:
+        return False
+    t = kt[0]
+    g = _gap(t)
+    kids = list(box)
+    i = kids.index(t)
+    old = [k for k in kids[max(0, i - 2):i] if k.get('class') == 'mark']
+    new = mark(t.get('x'), t.get('y'), want['fill'], want['letter'], want.get('label', '')) if want else []
+    for k in old + new:
+        k.tail = '\n'
+    if (g is not None) == bool(want) and _same(old, new) and (g is None or g.get('dx') == '%g' % MARK_DX):
+        return False
+    if want and g is not None:
+        g.set('dx', '%g' % MARK_DX)
+    elif want:                                                    # the tag (up to the number link) goes into the shifted tspan
+        a = t.find(dom.T('a'))
+        before = list(t)[:list(t).index(a)] if a is not None else []
+        g = dom.E('tspan', {'dx': '%g' % MARK_DX}, (t.text or '').rstrip(' ') or None, tail=' ')
+        for k in before:
+            t.remove(k)
+            g.append(k)
+        if before:
+            before[-1].tail = (before[-1].tail or '').rstrip(' ') or None
+        t.text = None
+        t.insert(0, g)
+    elif g is not None:                                           # the tag back out of the tspan
+        t.remove(g)
+        moved = list(g)
+        t.text = g.text
+        for j, k in enumerate(moved):
+            t.insert(j, k)
+        if moved:
+            moved[-1].tail = (moved[-1].tail or '') + (g.tail or '')
+        else:
+            t.text = (t.text or '') + (g.tail or '')
+    for k in old:
+        box.remove(k)
+    i = list(box).index(t)
+    for j, k in enumerate(new):
+        box.insert(i + j, k)
+    return True
+
+
+def _style_of(el):
+    s = el.get('style') or ''
+    size = float((re.search(r'font-size:([\d.]+)px', s) or [0, KIND_PX])[1])
+    sp = float((re.search(r'letter-spacing:([\d.]+)', s) or [0, KIND_SPACING])[1])
+    bold = int((re.search(r'font-weight:(\d+)', s) or [0, 700])[1]) >= 600
+    return size, sp, bold
+
+
+def text_width(t):
+    """Estimated width in px of a kind text element: each run in the size, spacing and weight of the styled tspan that holds it (the
+    class defaults outside one), plus a gap tspan's dx; a tooltip does not count."""
+    w = 0.0
+    runs = []
+
+    def walk(el):
+        nonlocal w
+        if dom.tag(el) == 'title':
+            return
+        if dom.tag(el) == 'tspan' and el.get('dx'):
+            w += float(el.get('dx'))
+        own = el if (dom.tag(el) == 'tspan' and el.get('style')) else None
+        if el.text:
+            runs.append((el.text, own))
+        for c in el:
+            walk(c)
+            if c.tail:
+                runs.append((c.tail, None))
+    walk(t)
+    for txt, st in runs:
+        size, sp, bold = _style_of(st) if st is not None else (KIND_PX, KIND_SPACING, True)
         f = load('bold' if bold else 'regular', int(size * 4))
         for ch in txt:
             if ch == '️':
@@ -132,113 +190,105 @@ def text_width(inner):
 
 
 def header(x, y, color, kind, link, who, umbrella=False, limit=None, gap=False):
-    """Markup of the first line. `link` is the finished `<a>` markup; `who` is the XML-escaped login text (issue) or `by login` (pull
-    request), None for a pull request with no author. `x`, `y` are the text origin (box x + 14, box y + 28). `limit` is the x the line
-    must end before. Returns (markup, two_lines)."""
+    """The first line of a box. `link` is the `<a>` element of its number; `who` is the login text (issue) or `by login` (pull
+    request), None for a pull request with no author. `x`, `y` are the text origin (box x + 14, box y + 28). `limit` is the x the
+    line must end before. Returns ([text] or [text, second text], two_lines)."""
     pr = kind == 'PR'
-    first = '<text class="kind" x="%s" y="%s" style="fill:%s">%s%s' % (x, y, color, tag(kind, umbrella, gap), link)
-    one = first + (' ' + _tail(who, pr) if who is not None else '') + '</text>'
-    if who is None or limit is None or float(x) + text_width(one[one.index('>', one.index('style=')) + 1:-7]) <= limit:
-        return one, False
-    two = '<text class="kind" x="%s" y="%s" style="fill:%s">%s</text>' % (x, '%g' % round(float(y) + 13, 1), color, _tail(who, pr))
-    return first + '</text>\n' + two, True
+    attrs = {'class': 'kind', 'x': x, 'y': y, 'style': 'fill:%s' % color}
+    one = dom.E('text', attrs)
+    _start(one, kind, umbrella, gap)
+    one.append(copy.deepcopy(link))
+    list(one)[-1].tail = None
+    if who is not None:
+        add_text(one, ' ')
+        _tail(one, who, pr)
+    if who is None or limit is None or float(x) + text_width(one) <= limit:
+        return [one], False
+    first = dom.E('text', attrs)
+    _start(first, kind, umbrella, gap)
+    first.append(copy.deepcopy(link))
+    list(first)[-1].tail = None
+    two = dom.E('text', dict(attrs, y='%g' % round(float(y) + 13, 1)))
+    _tail(two, who, pr)
+    return [first, two], True
 
 
-def kind_of(markup):
-    """'ISSUE', 'UMBRELLA', 'PR' (or None) of a box group, from its first kind text. Reads the old tag UMBRELLA too."""
-    m = KIND_TEXT.search(markup)
-    if not m:
+def kind_of(box):
+    """'ISSUE', 'UMBRELLA', 'PR' (or None) of a box group, from its first kind text."""
+    kt = kind_texts(box)
+    if not kt:
         return None
-    s = m.group(4)
-    g = gap_of(s)
-    if g:                                                         # a marked box: the tag ends its shifted tspan ("ISSUE</tspan> ")
-        s = re.sub(r'(ISSUE|PR)</tspan> ', r'\1 ', s[len(g):], count=1)
-    if s.startswith(UMB_OPEN) or s.startswith('UMBRELLA '):
+    t = kt[0]
+    g = _gap(t)
+    src = g if g is not None else t
+    head = src.text or ''
+    for c in src:
+        if dom.tag(c) == 'a':
+            break
+        head += dom.plain(c) + (c.tail or '')
+    if g is not None:
+        head += ' ' + (t.text or '')
+    head = head.strip()
+    if head.startswith(EMOJI[0]) or head.startswith('UMBRELLA'):
         return 'UMBRELLA'
-    return 'PR' if s.startswith('PR ') else 'ISSUE' if s.startswith('ISSUE ') else None
+    return 'PR' if head.startswith('PR') else 'ISSUE' if head.startswith('ISSUE') else None
 
 
-def who_of(markup):
+def _names(box):
+    return [s for t in kind_texts(box) for s in t.iter(dom.T('tspan')) if s.get('style') == NAME_STYLE]
+
+
+def who_of(box):
     """The login text (or `by login`) of a box drawn in this form, or None."""
-    found = NAME_TSPAN.findall(markup)
-    return found[-1] if found else None
+    n = _names(box)
+    return n[-1].text if n else None
 
 
-def set_who(markup, label):
-    """Replace the login text. Returns (markup, old) or (markup, None) when the box is not drawn in this form."""
-    ms = list(NAME_TSPAN.finditer(markup))
-    if not ms:
-        return markup, None
-    m = ms[-1]
-    return markup[:m.start(1)] + label + markup[m.end(1):], m.group(1)
+def set_who(box, label):
+    """Replace the login text. Returns the old one, or None when the box is not drawn in this form."""
+    n = _names(box)
+    if not n:
+        return None
+    old = n[-1].text
+    n[-1].text = label
+    return old
 
 
-TAIL_LINE = re.compile(r'\n<text class="kind" x="[\d.]+" y="[\d.]+" style="fill:#[0-9a-f]{6}">((?:(?!<a |</text>).)*)</text>', re.S)
-
-
-def refit(markup):
-    """Lay out the first line of a box again after its login changed (set_who swaps only the text): one line when it ends before the
-    pill (and cross), else the arrow and the name on a second line 13px lower, as header() draws it. Returns (markup, lines before,
-    lines after); (markup, None, None) when the box is not drawn in this form."""
-    m = KIND_TEXT.search(markup)
-    who = who_of(markup)
-    if not m or who is None:
-        return markup, None, None
-    x, y, color, inner = m.group(1), m.group(2), m.group(3), m.group(4)
-    link = re.search(r'<a .*?</a>', inner, re.S)
-    if not link:
-        return markup, None, None
-    end = m.end()
-    t = TAIL_LINE.match(markup, end)
-    before = 2 if t and NAME_TSPAN.search(t.group(1)) else 1
-    if before == 2:
-        end = t.end()
-    kind = kind_of(markup)
-    umb = kind == 'UMBRELLA'
-    new, two = header(x, y, color, 'ISSUE' if umb else kind, link.group(0), who, umb, _limit(markup[end:end + 1800], float(x)),
-                      bool(gap_of(inner)))
-    return markup[:m.start()] + new + markup[end:], before, 2 if two else 1
-
-
-def _limit(tail, x):
-    """The x a header must end before, from the pill (and red cross) that follow it in the box markup."""
-    cut = tail.find('class="ttl"')
-    seg = tail[:cut if cut > 0 else 1500]
-    p = re.search(r'<rect x="([\d.]+)" y="[\d.]+" width="[\d.]+" height="20" rx="10"', seg)
-    if not p:
+def _limit(box, x):
+    """The x a header must end before: the pill (and the red cross beside it)."""
+    pill = next((r for r in box if dom.tag(r) == 'rect' and r.get('height') == '20' and r.get('rx') == '10'), None)
+    if pill is None:
         return x + 232
-    c = re.search(r'<line x1="([\d.]+)"[^>]*stroke="#ff2a2a"', seg)
-    return float(c.group(1)) - 12 if c else float(p.group(1)) - 6
+    cross = next((ln for ln in box if dom.tag(ln) == 'line' and ln.get('stroke') == '#ff2a2a'), None)
+    return dom.num(cross, 'x1') - 12 if cross is not None else dom.num(pill, 'x') - 6
 
 
-def restyle(svg):
-    """Old form to the single-line form, for every box and pop-up. Returns (svg, counts)."""
-    n = {'headers': 0, 'umbrella': 0, 'second line': 0}
-
-    def fix(m):
-        x, y, color, k, link = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
-        name = m.group(9)
-        pr = k == 'PR'
-        umb = k == 'UMBRELLA'
-        kind = 'ISSUE' if umb else k
-        limit = _limit(svg[m.end():m.end() + 1800], float(x))
-        out, two = header(x, y, color, kind, link, name if name is not None else None, umb, limit)
-        n['headers'] += 1
-        n['umbrella'] += umb
-        n['second line'] += two
-        return out
-
-    return OLD.sub(fix, svg), n
-
-
-def main():
-    if len(sys.argv) != 4 or sys.argv[1] != 'restyle':
-        sys.exit(__doc__)
-    s = open(sys.argv[2], encoding='utf-8').read()
-    out, n = restyle(s)
-    open(sys.argv[3], 'w', encoding='utf-8').write(out)
-    print('%s -> %s: %d headers converted (%d umbrella, %d on two lines)' % (sys.argv[2], sys.argv[3], n['headers'], n['umbrella'], n['second line']))
-
-
-if __name__ == '__main__':
-    main()
+def refit(box, dry=False):
+    """Lay out the first line of a box again after its login changed (set_who swaps only the text): one line when it ends before the
+    pill (and cross), else the arrow and the name on a second line 13px lower, as header() draws it. Returns (lines before, lines
+    after), or (None, None) when the box is not drawn in this form. Changes the box unless dry."""
+    kt = kind_texts(box)
+    who = who_of(box)
+    if not kt or who is None:
+        return None, None
+    t = kt[0]
+    link = t.find('.//' + dom.T('a'))
+    if link is None:
+        return None, None
+    before = 2 if len(kt) > 1 and kt[1].find(dom.T('a')) is None and any(s.get('style') == NAME_STYLE for s in kt[1].iter(dom.T('tspan'))) else 1
+    kind = kind_of(box)
+    umb = kind == 'UMBRELLA'
+    new, two = header(t.get('x'), t.get('y'), (t.get('style') or 'fill:#000000')[len('fill:'):], 'ISSUE' if umb else kind, link, who,
+                      umb, _limit(box, float(t.get('x'))), _gap(t) is not None)
+    after = 2 if two else 1
+    old = kt[:before]
+    for e in new:
+        e.tail = '\n'
+    if dry or _same(old, new):
+        return before, after
+    i = list(box).index(t)
+    for e in old:
+        box.remove(e)
+    for j, e in enumerate(new):
+        box.insert(i + j, e)
+    return before, after
