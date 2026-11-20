@@ -7,40 +7,37 @@ Per file it prints: canvas size and area; boxes; arrows; straight arrows (no ben
 important arrows (draw.IMPORTANCE tier 3); jump arcs (crossings); frame area (sum of frame rectangles); box fill (box area / frame
 area, higher is denser). All deterministic, read from the SVG only. Run check_diag.py for faults and NO PATH comes from build.py.
 """
-import os, re, sys, tempfile
+import os, sys, tempfile
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import draw, model
+import dom, draw, model
 
 def measure(path):
-    text = open(path, encoding='utf-8').read()
-    W, H = (int(float(v)) for v in re.search(r'<svg[^>]* width="([\d.]+)" height="([\d.]+)"', text).groups())
-    sc, _ = model.read(text)
+    doc = dom.load(path)
+    W, H = (int(v) for v in doc.size())
+    sc, _ = model.read(doc)
     m = dict(canvas='%dx%d' % (W, H), area_M=round(W * H / 1e6, 1), boxes=len(sc.boxes))
-    arrows = straight = bends = 0
+    arrows = straight = bends = arcs = 0
     length = imp_len = 0.0
-    for ln in text.split('\n'):
-        if not (ln.startswith('<path d="M') and 'marker-end' in ln):
-            continue
+    for p, raw in zip(doc.arrows(), sc.arrows):
         pts = []
-        for p in model.arrow_points(ln):             # a jump arc leaves points on a straight run: they are not bends
-            if len(pts) >= 2 and (pts[-2][0] == pts[-1][0] == p[0] or pts[-2][1] == pts[-1][1] == p[1]):
-                pts[-1] = p
-            elif not pts or p != pts[-1]:
-                pts.append(p)
+        for q in raw:                                # a jump arc leaves points on a straight run: they are not bends
+            if len(pts) >= 2 and (pts[-2][0] == pts[-1][0] == q[0] or pts[-2][1] == pts[-1][1] == q[1]):
+                pts[-1] = q
+            elif not pts or q != pts[-1]:
+                pts.append(q)
         arrows += 1
         b = max(len(pts) - 2, 0)
         bends += b
         straight += (b == 0)
+        arcs += len(dom.hops(p))
         L = sum(abs(x2 - x1) + abs(y2 - y1) for (x1, y1), (x2, y2) in zip(pts, pts[1:]))
         length += L
-        kind = model.MARKER_KIND.get(re.search(r'marker-end="url\(#([^)]+)\)"', ln).group(1))
-        if draw.IMPORTANCE.get(kind, 2) == 3:
+        if draw.IMPORTANCE.get(model.kind_of(p), 2) == 3:
             imp_len += L
     m.update(arrows=arrows, straight=straight, bends=bends, length_k=round(length / 1000, 1), tier3_length_k=round(imp_len / 1000, 1),
-             jump_arcs=len(re.findall(r' A7 7 0 0 [01] ', text)))
-    frames = re.findall(r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"[^>]*stroke-dasharray', text)
-    fa = sum(float(w) * float(h) for _, _, w, h in frames)
+             jump_arcs=arcs)
+    fa = sum(r[2] * r[3] for r in sc.frames)
     ba = sum(r[2] * r[3] for r in sc.boxes.values())
     m.update(frame_area_M=round(fa / 1e6, 1), box_fill=round(ba / fa, 3) if fa else None)
     return m

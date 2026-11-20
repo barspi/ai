@@ -648,6 +648,11 @@ def relabel(doc, hop_pad=0, redo=()):
                     sc.labels.remove(tuple(rect))
                     failed.append((round(cx), round(cy), 'WARN: a second label of #%d %s #%d (it has its own): removed' % (dom.key(dup)[0], dom.key(dup)[2], dom.key(dup)[1])))
                     continue
+                if orphan and not any(_on(pts_of[id(p)], cx, cy) for p in paths):   # it names no arrow and lies on none: it labels nothing
+                    doc.labels_g.remove(lab)
+                    sc.labels.remove(tuple(rect))
+                    failed.append((round(cx), round(cy), 'WARN: a %s label on no arrow (its arrow is gone): removed' % word))
+                    continue
                 failed.append((round(cx), round(cy), 'no arrow of this word to attach the label to'))
                 continue
             new, nshift = route.place_label(others, own_pts, word, w, h, shaft=route.LABEL_SHAFT) or \

@@ -21,15 +21,16 @@ file for this one build: do not keep it.
 
 What it does, with the skill's own modules and nothing else: layout.py puts the boxes in columns and rows and draws the easy arrows;
 route.py finds a path for every other arrow in the picture as it is; hops.py draws the jump arcs; collapse.py collapses the boxes
-that have "collapsed"; the legend, the header and the find box are written here. It prints what it could not route or label: say so
+that have "collapsed"; the legend, the header and the find box are made here. The document is built as elements (dom.py) and written
+once. It prints what it could not route or label: say so
 to the user, and do not draw such an arrow worse by hand. Then run check_diag.py. A box needs no x or y: the layout decides.
 """
-import json, os, re, sys, tempfile
+import json, os, sys, tempfile
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import draw, layout, route, hops, collapse, svgmeta
+import dom, draw, layout, route, hops, collapse, svgmeta
 from fonts import load
 
 
@@ -61,15 +62,7 @@ def main():
         P = layout.plan(pl_nodes, edges)
     rect = P['rect']
 
-    # ---------------------------------------------------------------- boxes (full size; collapse.process shrinks the collapsed ones)
-    boxes, natural = [], {}
-    for n in nodes:
-        x, y, w, h = rect[n['num']]
-        mk, hh = draw.box(ctx, n, x, y, min_h=0 if n.get('collapsed') else h)
-        boxes.append(mk)
-        natural[n['num']] = hh
-
-    # ---------------------------------------------------------------- page
+    # ---------------------------------------------------------------- page: the document is built as elements (dom.py), written once
     right = P['right']
     LX = right + 60
     W = max(int(LX + draw.LEGEND_W + 60), 1500)
@@ -77,54 +70,60 @@ def main():
     states = {n['state'] for n in nodes}
     leg, leg_h = draw.legend(LX, layout.TOP, kinds, states)
     H = int(max(P['bottom'], layout.TOP + leg_h) + 80)
-    head = [
-        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%d" height="%d" viewBox="0 0 %d %d" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">' % (W, H, W, H),
-        '<title>%s</title>' % draw.esc(re.sub(r'\s+', ' ', spec.get('title', 'Lineage diagram'))),
-        '<desc>%s</desc>' % draw.esc(spec.get('desc', 'Issues and pull requests of %s: what spawned, closed or replaced what.' % spec['repo'])),
-        draw.defs(),
-        '<rect x="0" y="0" width="%d" height="%d" fill="%s"/>' % (W, H, draw.PAGE),
-        '<text class="h1" x="80" y="70">%s</text>' % ctx.rich(spec.get('title', 'Lineage diagram')),
-        '<text class="h2" x="80" y="100"><tspan style="font-weight:700">Repository: %s</tspan></text>' % draw.esc(spec['repo']),
-        '<text class="h2" x="80" y="124">%s</text>' % draw.facts(spec['repo'], (spec.get('asOf') or {}).get('sha'),
-                                                                   (spec.get('asOf') or {}).get('branch'), spec.get('date', '')),
-    ]
-    frame_lines = []
+    E = dom.E
+    root = E('svg', {'width': '%d' % W, 'height': '%d' % H, 'viewBox': '0 0 %d %d' % (W, H),
+                     'font-family': 'Helvetica Neue, Helvetica, Arial, sans-serif'}, text='\n', tail=None)
+    root.append(E('title', {}, ' '.join(spec.get('title', 'Lineage diagram').split())))
+    root.append(E('desc', {}, spec.get('desc', 'Issues and pull requests of %s: what spawned, closed or replaced what.' % spec['repo'])))
+    root.append(draw.defs())
+    root.append(E('rect', {'x': '0', 'y': '0', 'width': '%d' % W, 'height': '%d' % H, 'fill': draw.PAGE}))
+    root.append(draw.text_line('h1', 80, 70, spec.get('title', 'Lineage diagram'), ctx.link))
+    root.append(E('text', {'class': 'h2', 'x': 80, 'y': 100}, children=[E('tspan', {'style': 'font-weight:700'}, 'Repository: %s' % spec['repo'], tail=None)]))
+    fl = E('text', {'class': 'h2', 'x': 80, 'y': 124})
+    draw.facts(fl, spec['repo'], (spec.get('asOf') or {}).get('sha'), (spec.get('asOf') or {}).get('branch'), spec.get('date', ''))
+    root.append(fl)
+    doc = dom.Doc(root)                                   # the layers: frames, arrows, boxes, labels
     for name, fx, fy, fw, fh in P['frames']:
-        frame_lines += draw.frame(fx, fy, fw, fh, name)
+        doc.frames_g.append(draw.frame(fx, fy, fw, fh, name))
+    # ---------------------------------------------------------------- boxes (full size; collapse.process shrinks the collapsed ones)
+    for n in nodes:
+        x, y, w, h = rect[n['num']]
+        el, hh = draw.box(ctx, n, x, y, min_h=0 if n.get('collapsed') else h)
+        doc.add_box(el)
+    root.append(dom.group({'id': 'legend'}, leg))
+    doc._index()
     import refresh_scripts                        # the find box script, then the click highlight script (refresh_scripts.py)
-    text = refresh_scripts.refresh('\n'.join(head + frame_lines + ['<!--ARROWS-->'] + boxes + ['<!--LABELS-->', '<!--legend-->'] + leg +
-                                             ['<!--/legend-->', '</svg>', '']))
+    refresh_scripts.refresh(doc)
 
     # ---------------------------------------------------------------- collapsed boxes, on request only
     sets = {n['num']: n['collapsed'] for n in nodes if n.get('collapsed')}
     if sets:
-        text, log = collapse.process(text, sets)
-        lines = text.split('\n')
+        collapse.process(doc, sets)
         for n in sets:
-            collapse.set_height(lines, n, rect[n][3])       # collapse.process only knows 62px or what arrows ask for
-        text = '\n'.join(lines)
+            collapse.set_height(doc, n, rect[n][3])       # collapse.process only knows 62px or what arrows ask for
 
     # ---------------------------------------------------------------- arrows and labels
     pills = [(rect[n['num']][0] + 3 - 26, rect[n['num']][1] + 3 - 26, 52, 52) for n in nodes if n.get('new')]
     titles = [(fx, fy, fw_title + 32, 30) for (name, fx, fy, fw, fh), fw_title in ((f, ftl.getlength(f[0]) / 4) for f in P['frames'])]
     sc = route.Scene(rect, [(f[1], f[2], f[3], f[4]) for f in P['frames']], titles, pills, [], bounds=(30, layout.TOP - 25, LX - 25, int(P['bottom']) + 60))
-    arrow_lines, label_lines, problems, nopath = [], [], [], []
+    problems, nopath, drawn = [], [], 0
 
     def add(a, b, kind, pts):
         sc.arrows.append(list(pts))
-        arrow_lines.append(draw.arrow(pts, kind, a, b))
+        el = draw.arrow(pts, kind, a, b)
+        doc.add_arrow(el)
+        return el
 
     easy = P['easy']
-    for a, b, kind, pts in easy:
-        add(a, b, kind, pts)
-    placed = []
-    for a, b, kind, pts in easy:
+    els = [add(a, b, kind, pts) for a, b, kind, pts in easy]
+    for (a, b, kind, pts), el in zip(easy, els):
         lab = route.place_label(sc, pts, kind)
         if lab:
             sc.add(None, kind, lab)
-            label_lines += draw.label(kind, *lab)
+            doc.add_label(draw.label(kind, lab[0], lab[1], None, el.get('id')))
         else:
             problems.append('no free straight stretch for the label of #%s %s #%s' % (a, kind, b))
+    drawn = len(easy)
 
     def span(e):
         ra, rb = rect[e[0]], rect[e[1]]
@@ -138,68 +137,68 @@ def main():
             nopath.append((a, b, kind))
             continue
         pts, lab = got[0], got[1]
-        add(a, b, kind, pts)
+        el = add(a, b, kind, pts)
+        drawn += 1
         if lab:
             dx, dy = lab[2] or (0, 0)
             sc.add(None, kind, (lab[0] + dx, lab[1] + dy))
-            label_lines += draw.label(kind, lab[0], lab[1], lab[2])
+            doc.add_label(draw.label(kind, lab[0], lab[1], lab[2], el.get('id')))
         else:
             problems.append('no free straight stretch for the label of #%s %s #%s' % (a, kind, b))
 
-    text = text.replace('<!--ARROWS-->', '\n'.join(arrow_lines)).replace('<!--LABELS-->', '\n'.join(label_lines))
-    text, added, removed = hops.add_hops(text)
+    added, removed = hops.add_hops(doc)
     import model                                  # the jump arcs exist only now: move every label that sits too near one
-    text, moved, failed = model.relabel(text, hop_pad=20)
+    moved, failed = model.relabel(doc, hop_pad=20)
     for x, y, why in failed:
         problems.append('label near (%d,%d): %s' % (x, y, why))
     import straighten, rules                      # Z-shaped arrows made straight where a box can move; far low arrows from closed work dropped
-    st_text, st_done, _, st_problems, st_before, st_after = straighten.straighten(text)
+    t = doc.copy()
+    st_done, _, st_problems, st_before, st_after = straighten.straighten(t)
     if st_done and st_after <= st_before:
-        text = st_text
+        doc.take(t)
         problems += st_problems
         print('straighten: %d arrows made straight' % len(st_done))
     import reroute                                # straightening frees room: an arrow that had to leave its frame tries inside again
-    leavers = reroute.leaves_frame(text)
+    leavers = reroute.leaves_frame(doc)
     if leavers:
-        before_r = model.repair(text, count_only=True)[1]
-        rr, rr_done, _ = reroute.reroute(text, leavers)
-        rr, _, _ = hops.add_hops(rr)
-        rr, _, _ = model.relabel(rr, hop_pad=20)
-        if model.repair(rr, count_only=True)[1] <= before_r:
-            text = rr
-            print('reroute: %d arrows that left their frame routed again, %d still leave it' % (len(rr_done), len(reroute.leaves_frame(text))))
-    if nopath:                                    # no room for them in their frame: model.route_arrows grows it (frames.grow)
-        pend = []
-        for a, b, kind in nopath:
-            text, p = model.new_arrow(text, a, b, kind)
-            pend.append(p)
-        res = model.route_arrows(text, pend)
-        text = res.text
+        before_r = model.repair(doc, count_only=True)[0]
+        t = doc.copy()
+        rr_done, _ = reroute.reroute(t, leavers)
+        hops.add_hops(t)
+        model.relabel(t, hop_pad=20)
+        if model.repair(t, count_only=True)[0] <= before_r:
+            doc.take(t)
+            print('reroute: %d arrows that left their frame routed again, %d still leave it' % (len(rr_done), len(reroute.leaves_frame(doc))))
+    if nopath:                                    # no room for them in their frame: model.route_arrows inflates it (frames.inflate)
+        pend = [model.new_arrow(doc, a, b, kind) for a, b, kind in nopath]
+        res = model.route_arrows(doc, pend)
         nopath = [(a, b, kind) for a, b, kind, _ in res.failed]
         problems = [p for p in problems if not p.startswith('NO PATH') or any('#%s %s #%s' % x in p for x in nopath)]
         for g in res.grown:
             print('frame "%s" inflated (%s) to make room for an arrow' % g)
-    if svgmeta.read(text) is None:
-        text = svgmeta.write(text, svgmeta.new_meta(spec['repo'], spec.get('roots') or ()))
-    for a2, b2, kind2, why2 in rules.far_low(text):
-        text = svgmeta.drop(text, a2, b2, 'low importance, from closed work, and too far to draw: %s' % why2)
+    if svgmeta.read(doc) is None:
+        svgmeta.write(doc, svgmeta.new_meta(spec['repo'], spec.get('roots') or ()))
+    for a2, b2, kind2, why2 in rules.far_low(doc):
+        svgmeta.drop(doc, a2, b2, 'low importance, from closed work, and too far to draw: %s' % why2)
         print('not drawn: #%s %s #%s (%s)' % (a2, kind2, b2, why2))
     import fit_heights                            # give back the side room the layout reserved and the router did not use
-    fitted, changed, _, fit_problems, before, after, _ = fit_heights.fit(text)
+    t = doc.copy()
+    changed, _, fit_problems, before, after, _ = fit_heights.fit(t)
     if changed and after <= before:
-        text = fitted
+        doc.take(t)
         problems += fit_problems
         print('fit_heights: %d collapsed boxes shortened by %.0fpx' % (len(changed), sum(o - h for _, o, h in changed)))
     meta = svgmeta.new_meta(spec['repo'], spec.get('roots') or ())     # the facts with no box or arrow of their own (svgmeta.py)
     meta.update({k: v for k, v in (spec.get('meta') or {}).items() if k not in ('format', 'repo', 'roots')})
-    for x in (svgmeta.read(text) or {}).get('nopath', []):             # what the steps above left undrawn (rules.far_low)
+    for x in (svgmeta.read(doc) or {}).get('nopath', []):              # what the steps above left undrawn (rules.far_low)
         svgmeta.add_nopath(meta, x['from'], x['to'], x['kind'], x['reason'])
     for a, b, kind in nopath:
         svgmeta.add_nopath(meta, a, b, kind, 'no clean path when the diagram was built')
-    text = svgmeta.write(text, meta)
-    open(out_path, 'w', encoding='utf-8').write(text)
+    svgmeta.write(doc, meta)
+    doc.write(out_path)
+    W, H = doc.size()
     print('wrote %s: %dx%d, %d boxes, %d arrows (%d by the layout, %d by the router), %d jump arcs' % (
-        out_path, W, H, len(nodes), len(arrow_lines), len(easy), len(arrow_lines) - len(easy), added))
+        out_path, W, H, len(nodes), len(doc.arrows()), len(easy), len(doc.arrows()) - len(easy), added))
     for p in problems:
         print('PROBLEM', p)
     print('next: check_diag.py %s' % out_path)

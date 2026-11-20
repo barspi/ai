@@ -21,18 +21,19 @@ Method (generic, read from the SVG; nothing about one diagram):
    model.relabel() moves labels that sit badly. If the result has more invalid arrows than the input had, nothing is written (exit 1)
    unless --force is given. Run check_diag.py afterwards.
 """
-import json, os, re, sys, tempfile
+import json, os, sys, tempfile
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import collapse, hops, model
+import collapse, dom, hops, model
 
 VGAP = 100.0
 
 
-def compute(text, gap=28.0, min_gap=60.0, only=None):
+def compute(doc, gap=28.0, min_gap=60.0, only=None):
     """only: words of one frame's title; then only the boxes of that frame (and of frames inside it) close their gaps, only that
-    frame shrinks, and what lies below it in the same columns moves up by the same amount. Every other gap stays."""
-    lines, box, pop, frame = collapse.parse(text)
+    frame shrinks, and what lies below it in the same columns moves up by the same amount. Every other gap stays. Reads doc."""
+    box = {n: dict(zip('xywh', r)) for n, r in doc.box_rects().items()}
+    frame = [dict(zip('xywh', dom.frame_rect(f)), name=dom.frame_name(f)) for f in doc.frames()]
     R = {n: [b['x'], b['y'], b['w'], b['h']] for n, b in box.items()}
     member = {}
     for n, (x, y, w, h) in R.items():
@@ -46,7 +47,7 @@ def compute(text, gap=28.0, min_gap=60.0, only=None):
         t = frame[hit[0]]
         scope = {i for i, f in enumerate(frame) if t['x'] <= f['x'] and f['x'] + f['w'] <= t['x'] + t['w'] and t['y'] <= f['y'] and f['y'] + f['h'] <= t['y'] + t['h']}
     # straight horizontal arrows tie their two boxes into a chain; vertical arrows ask for a taller gap
-    arrows = [model.arrow_points(l) for l in lines if l.startswith('<path d="M') and 'marker-end' in l]
+    arrows = [dom.points(p) for p in doc.arrows()]
 
     def at(p):
         for n, (x, y, w, h) in R.items():
@@ -160,27 +161,27 @@ def main():
     args = [a for a in argv if not a.startswith('--')]
     if len(args) != 2:
         sys.exit(__doc__)
-    text = open(args[0], encoding='utf-8').read()
-    moves = compute(text, gap, only=only)
+    doc = dom.load(args[0])
+    moves = compute(doc, gap, only=only)
     if not moves['boxes'] and not moves['frames']:
         print('nothing to close')
-        open(args[1], 'w', encoding='utf-8').write(text)
+        doc.write(args[1])
         return
-    before = model.repair(text, count_only=True)[1]
-    res, log = collapse.process(text, {}, moves)
-    res, added, removed = hops.add_hops(res)
-    res, rerouted, bad = model.repair(res)                  # arrows the move left invalid are routed again, in the diagram as it is
-    res, added2, removed2 = hops.add_hops(res)
+    before = model.repair(doc, count_only=True)[0]
+    log = collapse.process(doc, {}, moves)
+    added, removed = hops.add_hops(doc)
+    rerouted, bad = model.repair(doc)                     # arrows the move left invalid are routed again, in the diagram as it is
+    added2, removed2 = hops.add_hops(doc)
     added, removed = added + added2, removed + removed2
-    res, relabeled, failed = model.relabel(res)
-    after = model.repair(res, count_only=True)[1]
+    relabeled, failed = model.relabel(doc)
+    after = model.repair(doc, count_only=True)[0]
     if after > before and '--force' not in sys.argv:     # a move must never leave the diagram worse than it was
         print('REFUSED: closing the gaps would leave %d arrows invalid (%d before). Nothing written. Collapse fewer boxes at a time, '
               'or run with --force and then model.py repair OUT.svg OUT.svg.' % (after, before))
         for p in bad:
             print('PROBLEM', p)
         sys.exit(1)
-    open(args[1], 'w', encoding='utf-8').write(res)
+    doc.write(args[1])
     print('moved %d boxes, %d frames; %d arrows routed again; jump arcs: %d added, %d stale removed; %d labels moved' % (
         len(moves['boxes']), len(moves['frames']), rerouted, added, removed, relabeled))
     print('\n'.join(l for l in log if not l.startswith('NOTE')))

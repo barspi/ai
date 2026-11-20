@@ -932,10 +932,11 @@ def selftest():
     lab = place_label(sc, pts, 'follow-up')
     check('a straight arrow has its label in the middle', lab is not None and abs(lab[0] - (100 + 800 - 11) / 2) < 1, 'label %s' % (lab,))
     # 6. a pinned arrow is still an arrow to every script
-    ln = '<path d="M1,2 L3,2" fill="none" marker-end="url(#h-led)" data-from="1" data-to="2" data-kind="led to"/>'
-    pl = svgmeta.pin(ln)
-    check('pin keeps the arrow readable', svgmeta.is_arrow(pl) and svgmeta.is_pinned(pl) and svgmeta.arrow_of(pl) == (1, 2, 'led to')
-          and svgmeta.pin(pl, False) == ln)
+    pl = draw.arrow([(1, 2), (3, 2)], 'led to', 1, 2)
+    svgmeta.pin(pl)
+    pinned = svgmeta.is_pinned(pl) and svgmeta.arrow_of(pl) == (1, 2, 'led to')
+    svgmeta.pin(pl, False)
+    check('pin keeps the arrow readable', pinned and not svgmeta.is_pinned(pl) and svgmeta.arrow_of(pl) == (1, 2, 'led to'))
     # 7. path_cost: a jog shorter than 30px costs JOG_COST
     c1 = path_cost(Sc({1: A, 2: B}), [(100, 230), (400, 230), (400, 245), (800, 245)], 1, 2)
     c2 = path_cost(Sc({1: A, 2: B}), [(100, 230), (400, 230), (400, 275), (800, 275)], 1, 2)

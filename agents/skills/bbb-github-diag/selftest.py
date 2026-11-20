@@ -20,7 +20,7 @@ usage: selftest.py [--no-static]
    - ports.py: #103's two arrows of one side drawn in the wrong order cross; check_diag.py warns; ports.py (B, then A) routes every
      arrow again and leaves no two arrows of one side crossing, every arrow kept, FAILS 0;
    - check_diag.py on the picture with the overlapping box: it must print FAIL lines, not a traceback.
-4. by_construction(): one case per rule of the by-construction work (SKILL.md, "Check"): only revise.py --render renders; an arrow
+4. by_construction(): one case per rule of the by-construction work (SKILL.md, "Check"): no script renders; an arrow
    between two boxes of one frame never leaves it, the frame grows and the frame below moves as much (frames.grow); add_nodes.py in
    a full frame puts the box inside it, beside `near`; route_labelled takes the next cheapest path when the cheapest has no room for
    the label, and no label goes where a jump arc will be; the spatial index answers like a full scan; collapse.py and move.py leave
@@ -34,13 +34,14 @@ usage: selftest.py [--no-static]
 7. finish_scope_cases(): model.finish's room and straighten passes take only the arrows the call routed.
 8. resolved_cases(): a `blocked by` arrow whose blocker is closed or merged is grey (svg_state.grey_resolved), and normal again
    once the blocker reopens; the checker accepts it.
-The in-process runs call each script's main() with sys.argv set, so a crash shows its traceback here.
+The in-process runs call each script's main() with sys.argv set, so a crash shows its traceback here. Every test input is made from
+the example by element and attribute edits of its document (dom.py), never by editing its text.
 """
 import contextlib, io, os, re, shutil, subprocess, sys, tempfile, traceback
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import add_nodes, collapse, model, move, ovg, ports, reroute, route, rules, svgmeta
+import add_nodes, collapse, dom, draw, model, move, ovg, ports, reroute, route, rules, svgmeta
 
 EXAMPLE = os.path.join(HERE, 'example', 'sample-lineage.svg')
 RUFF_IGNORE = 'F401,F841,F402'                   # dead code only; every other pyflakes rule is an error
@@ -94,8 +95,12 @@ def call(mod, argv, no_labels=False):
     return code, buf.getvalue()
 
 
+def load(path):
+    return dom.load(path)
+
+
 def arrows(path):
-    return model.count_arrows(open(path, encoding='utf-8').read())
+    return model.count_arrows(dom.load(path))
 
 
 def failure_paths(tmp):
@@ -127,7 +132,7 @@ def failure_paths(tmp):
           + ('' if code == 0 else ' (%s):\n%s' % (code, out)))
     if os.path.exists(d):
         check(arrows(d) == n0 - lost, 'only the arrows reported with no path are left out (%d of %d)' % (arrows(d), n0 - lost))
-        check(len(svgmeta.read(open(d, encoding='utf-8').read()).get('nopath', [])) >= lost, 'they are listed in nopath')
+        check(len(svgmeta.read(load(d)).get('nopath', [])) >= lost, 'they are listed in nopath')
 
     e = os.path.join(tmp, 'reroute.svg')
     code, out = call(reroute, [src, e, '101>110', '102>111'], no_labels=True)
@@ -136,16 +141,16 @@ def failure_paths(tmp):
     check(os.path.exists(e) and arrows(e) == n0, 'reroute.py keeps every arrow')
 
     crossed = os.path.join(tmp, 'crossed.svg')                         # #103's two arrows on its right side, in the wrong order
-    t = open(src, encoding='utf-8').read()
+    t = load(src)
     side = ports.groups(t)[(103, 'R')]
-    open(crossed, 'w', encoding='utf-8').write(ports.reorder(t, side, key=lambda e: [-v for v in ports.far_key(e)]) or t)
-    check(len(ports.crossing_pairs(open(crossed, encoding='utf-8').read())) == 1, 'ports.reorder in the wrong order makes them cross')
+    (ports.reorder(t, side, key=lambda e: [-v for v in ports.far_key(e)]) or t).write(crossed)
+    check(len(ports.crossing_pairs(load(crossed))) == 1, 'ports.reorder in the wrong order makes them cross')
     r = subprocess.run([sys.executable, os.path.join(HERE, 'check_diag.py'), crossed], capture_output=True, text=True)
     check(re.search(r'^WARN #103 -> #11\d and #103 -> #11\d: both on the R side of #103', r.stdout, re.M) is not None,
           'check_diag.py warns about two arrows of one side that cross')
     fixed = os.path.join(tmp, 'fixed.svg')
     code, out = call(ports, [crossed, fixed])
-    check(code == 0 and os.path.exists(fixed) and not ports.crossing_pairs(open(fixed, encoding='utf-8').read()),
+    check(code == 0 and os.path.exists(fixed) and not ports.crossing_pairs(load(fixed)),
           'ports.py (B, then A) leaves no two arrows of one side crossing' + ('' if code == 0 else ' (%s):\n%s' % (code, out)))
     check(os.path.exists(fixed) and arrows(fixed) == n0, 'ports.py keeps every arrow')
     if os.path.exists(fixed):
@@ -161,10 +166,10 @@ def failure_paths(tmp):
     check(r.returncode == 0 and re.search(r'^FAILS 0$', r.stdout, re.M) is not None, 'check_diag.py on the example: FAILS 0')
 
 
-def checked(text, tmp, name):
-    """(FAILS, WARNS, stdout) of check_diag.py on text."""
+def checked(doc, tmp, name):
+    """(FAILS, WARNS, stdout) of check_diag.py on the document, written to a file and checked by the command."""
     path = os.path.join(tmp, name)
-    open(path, 'w', encoding='utf-8').write(text)
+    doc.write(path)
     r = subprocess.run([sys.executable, os.path.join(HERE, 'check_diag.py'), path], capture_output=True, text=True)
     num = lambda w: int(m.group(1)) if (m := re.search(r'^%s (\d+)$' % w, r.stdout, re.M)) else -1
     return num('FAILS'), num('WARNS'), r.stdout + r.stderr
@@ -172,15 +177,17 @@ def checked(text, tmp, name):
 
 def two_frames():
     """The example with its frame made tight (6px under #104) and a second frame, "returns", 72px under it: the scene of the grow and
-    push tests. Returns (text, rect of the tight frame)."""
-    lines = open(EXAMPLE, encoding='utf-8').read().split('\n')
-    _, _, _, frs = collapse.parse('\n'.join(lines))
-    f = frs[0]
-    lines[f['rl']] = lines[f['rl']].replace('height="451.5"', 'height="433.5"')
-    below = lines[f['rl']].replace('y="595"', 'y="1100"').replace('height="433.5"', 'height="120"')
-    title = re.sub(r'y="([\d.]+)"', lambda m: 'y="%s"' % (float(m.group(1)) + 505), lines[f['tl']]).replace('guest checkout', 'returns')
-    lines[f['tl'] + 1:f['tl'] + 1] = [below, title]
-    return '\n'.join(lines), (f['x'], f['y'], f['w'], 433.5)
+    push tests. Returns (document, rect of the tight frame)."""
+    doc = load(EXAMPLE)
+    f = doc.frames()[0]
+    x, y, w, h = dom.frame_rect(f)
+    f[0].set('height', '433.5')
+    below = dom.copy.deepcopy(f)
+    dom.set_frame_rect(below, (x, 1100, w, 120))
+    below[1].text = (below[1].text or '').replace('guest checkout', 'returns')
+    below.set('data-name', 'returns')
+    doc.frames_g.insert(list(doc.frames_g).index(f) + 1, below)
+    return doc, (x, y, w, 433.5)
 
 
 def by_construction(tmp):
@@ -188,48 +195,48 @@ def by_construction(tmp):
     grows and pushes), add_nodes in a full frame, label room when a route is accepted, the spatial index, no stale state, the
     checker's FAIL and WARN."""
     import frames, spatial
-    # 1. no script renders unless asked: render_region.py and rsvg-convert are called by render_region.py and revise.py --render only
+    # 1. no script renders: render_region.py (and rsvg-convert) are called by nothing but render_region.py itself
     callers = [f for f in os.listdir(HERE) if f.endswith('.py') and f not in ('render_region.py', 'selftest.py')
                and re.search(r"'render_region\.py'|'rsvg-convert'", open(os.path.join(HERE, f), encoding='utf-8').read())]
-    rv = open(os.path.join(HERE, 'revise.py'), encoding='utf-8').read()
-    check(callers == ['revise.py'] and re.search(r"if o\.render and added:\n(?:.*\n){0,8}.*'render_region\.py'", rv) is not None,
-          '1. only revise.py --render renders (%s)' % callers)
+    check(callers == [], '1. no script renders (%s)' % callers)
     # 2. an arrow between two boxes of one frame never leaves it; with no room the frame grows and the frame below moves as much
-    text, tight = two_frames()
-    sc = model.scene(text)
+    doc, tight = two_frames()
+    sc = model.scene(doc)
     check(route.route(sc, 104, 112, 'B', 'B') is None, '2. route() gives no path rather than leave the frame')
-    text2, p = model.new_arrow(text, 104, 112, 'related', ('B', 'B'))
-    res = model.route_arrows(text2, [p])
-    sc2 = model.scene(res.text)
+    d2 = doc.copy()
+    p = model.new_arrow(d2, 104, 112, 'related', ('B', 'B'))
+    res = model.route_arrows(d2, [p])
+    sc2 = model.scene(d2)
     grown = sc2.frames[0][3] - tight[3]
-    check(res.routed and grown > 0 and not reroute.leaves_frame(res.text) and 'bottom' in str(res.grown),
+    check(res.routed and grown > 0 and not reroute.leaves_frame(d2) and 'bottom' in str(res.grown),
           '2. an arrow walled in at the bottom edge: the frame grew %dpx on that side and the arrow stays inside it (%s)' % (grown, res.grown))
     gap0, gap1 = 1100 - tight[1] - tight[3], sc2.frames[1][1] - sc2.frames[0][1] - sc2.frames[0][3]
     check(1100 <= sc2.frames[1][1] <= 1100 + grown and gap1 >= min(gap0, frames.KEEP['ff']) - .5 and sc2.frames[0][3] == tight[3] + grown,
           '2. the frame below moved down only by what the gap did not absorb (frames.cascade_gap): gap %d -> %d (%s)' % (gap0, gap1, sc2.frames))
-    f, w, out = checked(res.text, tmp, 'grown.svg')
+    f, w, out = checked(d2, tmp, 'grown.svg')
     check(f == 0, '2. check_diag.py after the push: FAILS 0' + ('' if f == 0 else ':\n' + out))
     # 2. frames.inflate, each profile: the inflated frame keeps its crossings and orthogonality, no box changes size, a frame
     #    beside or below keeps its exact internal geometry (translated as a whole), nothing is routed
-    ex = open(EXAMPLE, encoding='utf-8').read()
+    ex = load(EXAMPLE)
     exf = model.scene(ex).frames[0]
     for grow_by, profile in (({'right': 120}, 'linear'), ({'bottom': 90}, 'graded'), ({'left': 40, 'right': 40, 'top': 30, 'bottom': 30}, 'linear'),
                              ({'top': 60}, 'edge')):
-        push = frames.inflate(ex, exf, grow_by, profile)
-        check(len(push.cut) <= 1 and _inflate_ok(ex, push.text, exf), '2. frames.inflate %s %s: orthogonal, same crossings, boxes keep their size, '
+        t = ex.copy()
+        push = frames.inflate(t, exf, grow_by, profile)
+        check(len(push.cut) <= 1 and _inflate_ok(ex, t, exf), '2. frames.inflate %s %s: orthogonal, same crossings, boxes keep their size, '
               'what lies outside is translated' % (profile, grow_by))
     # 2. the cascade never leaves two frames overlapping, frames that touch both move
-    check(frames.selftest.__call__ is not None and _quiet(frames.selftest), '2. frames.selftest(): the cascade')
+    check(_quiet(frames.selftest), '2. frames.selftest(): the cascade')
     # 3. add_nodes.py in a full frame, near a box: inside the frame (grown), in near's column, no overlap
     spec = os.path.join(tmp, 'spec.json')
     open(spec, 'w').write('{"repo": "acme/shop", "boxes": [{"num": 150, "state": "open", "title": "a new issue in a full frame", '
                           '"meta": "opened 2026-01-05 · still open", "new": true, "near": 103, "frame": "guest checkout"}], '
                           '"arrows": [{"from": 103, "to": 150, "kind": "follow-up"}]}')
     src, dst = os.path.join(tmp, 'full.svg'), os.path.join(tmp, 'added.svg')
-    open(src, 'w', encoding='utf-8').write(text)
+    doc.write(src)
     code, out = call(add_nodes, [src, dst, spec])
     if code == 0 and os.path.exists(dst):
-        sc3 = model.scene(open(dst, encoding='utf-8').read())
+        sc3 = model.scene(load(dst))
         b = sc3.boxes.get(150)
         check(b is not None and route.holds(sc3.frames[0], b) and b[0] in (514.0, 514.0 + 260 + add_nodes.GAP_X, 990.5),
               '3. the new box is inside its grown frame, in or beside the column of `near` (%s)' % (b,))
@@ -238,31 +245,32 @@ def by_construction(tmp):
         need = sc3.frames[0][3] - tight[3]
         check(b is not None and need <= b[3] + frames.BOTTOM_PAD + 60, '3. the frame grew only by what the box needs (%dpx for a %dpx box)'
               % (need, b[3] if b else 0))
-        f, w, out = checked(open(dst, encoding='utf-8').read(), tmp, 'added2.svg')
+        f, w, out = checked(load(dst), tmp, 'added2.svg')
         check(f == 0, '3. check_diag.py after add_nodes.py: FAILS 0' + ('' if f == 0 else ':\n' + out))
     else:
         check(False, '3. add_nodes.py in a full frame ran (%s):\n%s' % (code, out))
-    check(model.count_arrows(res.text) == model.count_arrows(text) + 1, '2. the push routed again every arrow it cut: none lost')
+    check(model.count_arrows(d2) == model.count_arrows(doc) + 1, '2. the push routed again every arrow it cut: none lost')
     # 2. move.py: a box moved below the bottom of its frame stays where it was asked to go; the frame grows to hold it, the frame
     #    below moves, the box keeps its frame in its data-frame
     src, dst = os.path.join(tmp, 'two.svg'), os.path.join(tmp, 'moved.svg')
-    open(src, 'w', encoding='utf-8').write(text)
+    doc.write(src)
     code, out = call(move, [src, dst, '104@=,+60'])
-    t2 = open(dst, encoding='utf-8').read() if os.path.exists(dst) else ''
-    sc2 = model.scene(t2) if t2 else None
+    t2 = load(dst) if os.path.exists(dst) else None
+    sc2 = model.scene(t2) if t2 is not None else None
     check(sc2 is not None and sc2.boxes[104][1] == 960.5 and route.holds(sc2.frames[0], sc2.boxes[104])
           and sc2.frames[1][1] > 1100 and svgmeta.boxes(t2)[104]['frame'] == 'guest checkout',
           '2. move.py below the frame bottom: the box stays at y 960.5, the frame grows, the frame below moves (%s)' % (sc2 and sc2.boxes[104],))
-    f, w, out2 = checked(t2, tmp, 'moved2.svg')
-    check(f == 0, '2. check_diag.py after that move: FAILS 0' + ('' if f == 0 else ':\n' + out2))
+    if t2 is not None:
+        f, w, out2 = checked(t2, tmp, 'moved2.svg')
+        check(f == 0, '2. check_diag.py after that move: FAILS 0' + ('' if f == 0 else ':\n' + out2))
     # 2. move.py --grow on a bottom side is the same push
     code, out = call(move, [src, dst, '--grow', 'guest checkout:bottom:200'])
-    f, w, out2 = checked(open(dst, encoding='utf-8').read(), tmp, 'grown2.svg')
-    check(code == 0 and f == 0 and model.scene(open(dst, encoding='utf-8').read()).frames[1][1] == 1300,
+    f, w, out2 = checked(load(dst), tmp, 'grown2.svg')
+    check(code == 0 and f == 0 and model.scene(load(dst)).frames[1][1] == 1300,
           '2. move.py --grow NAME:bottom:PX pushes the frame below' + ('' if f == 0 else ':\n' + out2))
     # 2. reroute.py routes one arrow at a time with the others drawn: no arrow ends invalid that was valid
     code, out = call(reroute, [src, dst, '--in-frame', 'guest checkout'])
-    check(code == 0 and len(model.invalid(open(dst, encoding='utf-8').read())) <= len(model.invalid(text)),
+    check(code == 0 and len(model.invalid(load(dst))) <= len(model.invalid(doc)),
           '2. reroute.py --in-frame leaves no new invalid arrow' + ('' if code == 0 else ':\n' + out))
     # 4. label room is a test on the path: the cheapest straight path has no room (a label just above it), the next one has
     sc4 = route.Scene({1: (0, 200, 100, 60), 2: (360, 200, 100, 60)}, labels=[(100, 190, 260, 30)], bounds=(-600, -600, 3000, 3000))
@@ -276,7 +284,7 @@ def by_construction(tmp):
     check(lab is None, '4. no label within 20px of the jump arc hops.py will draw (%s)' % (lab,))
     # 5. the spatial index answers like a full scan; _hit by the index equals a scan of every item
     check(_quiet(spatial.selftest), '5. spatial.selftest()')
-    sc6 = model.scene(open(EXAMPLE, encoding='utf-8').read())
+    sc6 = model.scene(load(EXAMPLE))
     rnd = __import__('random').Random(3)
     differ = 0
     for _ in range(400):
@@ -290,44 +298,48 @@ def by_construction(tmp):
     shutil.copy(EXAMPLE, src)
     dst = os.path.join(tmp, 'c_out.svg')
     code, out = call(collapse, [src, dst, '--set', '113=old checkout totals', '--set', '101=a new keyword line'])
-    t6 = open(dst, encoding='utf-8').read() if os.path.exists(dst) else ''
-    check(code == 0 and t6 and not model.invalid(t6), '6. collapse.py leaves no invalid arrow (%s)' % (model.invalid(t6) if t6 else out))
+    t6 = load(dst) if os.path.exists(dst) else None
+    check(code == 0 and t6 is not None and not model.invalid(t6), '6. collapse.py leaves no invalid arrow (%s)' % (model.invalid(t6) if t6 is not None else out))
     dst = os.path.join(tmp, 'm_out.svg')
     code, out = call(move, [src, dst, '104@700,880'])        # #104 onto the path of #103 -> #113 (not its own arrow)
-    t6 = open(dst, encoding='utf-8').read() if os.path.exists(dst) else ''
-    check(code == 0 and t6 and not model.invalid(t6), '6. move.py routes again an arrow a moved box landed on (%s)' % (model.invalid(t6) if t6 else out))
+    t6 = load(dst) if os.path.exists(dst) else None
+    check(code == 0 and t6 is not None and not model.invalid(t6), '6. move.py routes again an arrow a moved box landed on (%s)'
+          % (model.invalid(t6) if t6 is not None else out))
     # 7. a short label shaft is a WARN with its measure, not a FAIL; two boxes on top of each other are a FAIL
-    t7 = open(EXAMPLE, encoding='utf-8').read()
-    t7 = t7.replace('<rect x="835.3" y="286.5"', '<rect x="890.3" y="286.5"').replace('x="871.0" y="299.5"', 'x="926.0" y="299.5"')
+    t7 = load(EXAMPLE)
+    lab7 = next(lb for lb in t7.labels() if dom.label_rect(lb)[:2] == (835.3, 286.5))
+    dom.shift(lab7, 55, 0)                                   # the label 55px along its arrow, toward its tip
     f, w, out = checked(t7, tmp, 'short.svg')
     check(f == 0 and re.search(r'^WARN label \d+ at .* leaves \d+/\d+px of straight shaft', out, re.M) is not None,
           '7. a label with a short shaft: WARN with its measure, FAILS 0' + ('' if f == 0 else ':\n' + out))
-    t8 = re.sub(r'(<g id="n122"[^>]*>\n<rect x=")1909(" y=")411', r'\g<1>1444\g<2>420', open(EXAMPLE, encoding='utf-8').read())
+    t8 = load(EXAMPLE)
+    r122 = t8.box(122).find(dom.T('rect'))
+    r122.set('x', '1444')
+    r122.set('y', '420')                                     # the rect of #122 onto #121 (its texts stay: the overlap is the rect)
     f, w, out = checked(t8, tmp, 'boxes.svg')
     check(re.search(r'^FAIL boxes #121 and #122 overlap', out, re.M) is not None, '7. two boxes on top of each other: FAIL')
 
 
 def room_cases(tmp):
-    """One case per rule of the room work (push.py, model.labels_on_top): labels painted last, no arrow without a label (relaxed
-    rules, then a push), a label that only fits relaxed is moved there by relabel, a detour opened by a one-sided push."""
+    """One case per rule of the room work (push.py, dom.py layers): labels painted last, no arrow without a label (relaxed rules,
+    then a push), a label that only fits relaxed is moved there by relabel, a detour opened by a one-sided push."""
     import push
-    ex = open(EXAMPLE, encoding='utf-8').read()
-    # A. a label written before a path that crosses it is painted under it: check_diag.py fails it; labels_on_top puts it last
-    lines = ex.split('\n')
-    j = next(i for i in range(len(lines)) if route.draw.label_at(lines, i))
-    n = 1 + route.draw.label_at(lines, j)[4]
-    first = next(i for i, ln in enumerate(lines) if svgmeta.is_arrow(ln))
-    early = '\n'.join(lines[:first] + lines[j:j + n] + [ln for i, ln in enumerate(lines[first:], first) if not j <= i < j + n])
+    ex = load(EXAMPLE)
+    # A. the labels layer painted before the arrows layer: check_diag.py fails it; a routed arrow's label always goes to the labels
+    #    layer, which comes after the arrows
+    early = ex.copy()
+    early.root.remove(early.labels_g)
+    early.root.insert(list(early.root).index(early.arrows_g), early.labels_g)
     f, w, out = checked(early, tmp, 'early.svg')
-    check(re.search(r'^FAIL label \d+ at .* is under a path', out, re.M) is not None, 'A. a label before the path that crosses it: FAIL')
-    fixed = model.labels_on_top(early)
-    f, w, out = checked(fixed, tmp, 'ontop.svg')
-    check(f == 0 and len(fixed) == len(early), 'A. labels_on_top puts every label after every path: FAILS 0' + ('' if f == 0 else ':\n' + out))
-    t, _ = model.take_out(ex, [first])                   # a routed path is written in its slot: its label must still end last
-    res = model.route_arrows(t, _)
-    rl = res.text.split('\n')
-    last = max(i for i, ln in enumerate(rl) if svgmeta.is_arrow(ln))
-    check(not any(route.draw.label_at(rl, i) for i in range(last)), 'A. model.route_arrows writes no label before a path')
+    check(re.search(r'^FAIL the labels layer comes before the arrows layer', out, re.M) is not None, 'A. labels painted before the paths: FAIL')
+    f, w, out = checked(ex, tmp, 'ontop.svg')
+    check(f == 0, 'A. the example, labels painted after the paths: FAILS 0' + ('' if f == 0 else ':\n' + out))
+    t = ex.copy()
+    first = t.arrows()[0]
+    res = model.route_arrows(t, model.take_out(t, [first]))
+    kids = list(t.root)
+    check(res.routed and kids.index(t.labels_g) > kids.index(t.arrows_g) and all(lb in list(t.labels_g) for lb in t.labels())
+          and t.label_of(t.arrow(dom.key(first))) is not None, 'A. model.route_arrows puts the label in the labels layer, naming its arrow')
     # B(a). relaxed: 20px, 8px and beside all fail (two labels block the places beside it); relaxed fits and covers nothing
     w8 = route.draw.label_width('follow-up')
     s8 = route.Scene({1: (0, 200, 100, 60), 2: (100 + w8 + 20, 200, 100, 60)}, labels=[(100, 196, 300, 20), (100, 244, 300, 20)],
@@ -340,20 +352,22 @@ def room_cases(tmp):
     # B(b). no place even relaxed: move.py puts #122 70px from #121; the room pass pushes a box until the label fits
     dst = os.path.join(tmp, 'tight.svg')
     src = os.path.join(tmp, 'ex.svg')
-    open(src, 'w', encoding='utf-8').write(ex)
+    ex.write(src)
     code, out = call(move, [src, dst, '122@1774,='])
-    t = open(dst, encoding='utf-8').read() if os.path.exists(dst) else ''
-    sc = model.scene(t) if t else None
+    t = load(dst) if os.path.exists(dst) else None
+    sc = model.scene(t) if t is not None else None
     gap = sc and sc.boxes[122][0] - sc.boxes[121][0] - sc.boxes[121][2]
-    f, w, out2 = checked(t, tmp, 'tight2.svg') if t else (-1, -1, '')
+    f, w, out2 = checked(t, tmp, 'tight2.svg') if t is not None else (-1, -1, '')
     check(code == 0 and sc is not None and gap > 70 and not push.needing_room(t) and f == 0 and 'PUSH room for the label of #121' in out
           and sc.boxes[122][2:] == (260.0, 122.0), 'B. an arrow with no room: its end boxes move apart (gap %s), it has a label, FAILS 0' % gap
           + ('' if code == 0 else ':\n' + out))
     # C. a label that has a place only relaxed (an arrow 6px from it) is moved there by relabel, not left where it sits badly
-    rl = ex.split('\n')
-    i113 = next(i for i, ln in enumerate(rl) if (model.svgmeta_arrow(ln) or ())[:2] == (113, 112))
-    rl.insert(i113, route.draw.arrow([(1075, 763), (1075, 863)], 'related', 112, 113))
-    t, fixed_n, failed = model.relabel('\n'.join(rl), hop_pad=route.LABEL_SHAFT)
+    t = ex.copy()
+    a113 = t.arrow((113, 112, 'supersedes'))
+    extra = route.draw.arrow([(1075, 763), (1075, 863)], 'related', 112, 113)
+    extra.tail = '\n'
+    t.arrows_g.insert(list(t.arrows_g).index(a113), extra)
+    fixed_n, failed = model.relabel(t, hop_pad=route.LABEL_SHAFT)
     check(not any('no straight stretch' in why for *_, why in failed) and (113, 112, 'supersedes') not in push.needing_room(t),
           'C. relabel places a label relaxed when nothing else fits, and no label covers anything (%s)' % failed)
     # D. a detour round a column whose gap is too narrow: the probe goes through the gap; one side is pushed by the whole need
@@ -397,13 +411,14 @@ def room_cases(tmp):
     check(ok, 'E. two frames whose gap holds no lane: both are blockers, one moved away by the whole need opens a short path (%s; %s)'
           % (bl, far))
     # E. push_box moves a frame rigidly: its boxes by the same vector, the frame and its title, and says so
-    text, _ = two_frames()
-    _, box0, _, frs = collapse.parse(text)
-    inside = [n for n, b in box0.items() if route.holds(collapse_rect(frs[0]), collapse_rect(b))]
-    p = push.push_box(text, ('f', 0), 'right', 40)
-    _, box1, _, frs1 = collapse.parse(p.text)
-    check(inside and all(p.moved.get(n) == (40.0, 0.0) and box1[n]['x'] == box0[n]['x'] + 40 for n in inside)
-          and frs1[0]['x'] == frs[0]['x'] + 40 and p.frames_moved and p.frames_moved[0][1:] == (40.0, 0.0),
+    doc, _ = two_frames()
+    box0 = doc.box_rects()
+    fr0 = dom.frame_rect(doc.frames()[0])
+    inside = [n for n, b in box0.items() if route.holds(fr0, b)]
+    p = push.push_box(doc, ('f', 0), 'right', 40)
+    box1 = doc.box_rects()
+    check(inside and all(p.moved.get(n) == (40.0, 0.0) and box1[n][0] == box0[n][0] + 40 for n in inside)
+          and dom.frame_rect(doc.frames()[0])[0] == fr0[0] + 40 and p.frames_moved and p.frames_moved[0][1:] == (40.0, 0.0),
           'E. push_box on a frame: the frame, its title and its boxes move 40px right together (%s)' % (p.frames_moved,))
     check(_quiet(push.selftest), 'B, D. push.selftest(): the cascade and reattach')
 
@@ -412,19 +427,20 @@ def next_to_cases(tmp):
     """add_nodes.py, a closing pull request for #103 in a frame whose column next to #103 is full (#112, #113) and whose spot under
     #103 is a little short (#104 too close): it lands next to #103 after a small push (no free spot elsewhere is taken), with no
     PROBLEM, every arrow kept, FAILS 0."""
-    ex = open(EXAMPLE, encoding='utf-8').read().replace('height="451.5"', 'height="560"', 1)   # the frame with room at its bottom
+    ex = load(EXAMPLE)
+    ex.frames()[0][0].set('height', '560')                    # the frame with room at its bottom
     src, dst, spec = (os.path.join(tmp, n) for n in ('nt.svg', 'nt2.svg', 'nt.json'))
-    open(src, 'w', encoding='utf-8').write(ex)
+    ex.write(src)
     open(spec, 'w').write('{"repo": "acme/shop", "boxes": [{"num": 160, "state": "waiting", "title": "the fix for the checkout issue and '
                           'its tests", "meta": "opened 2026-01-06 · still open", "author": "dev", "near": 103, "frame": "guest checkout"}], '
                           '"arrows": [{"from": 103, "to": 160, "kind": "closed by"}]}')
     sc0 = model.scene(ex)
     code, out = call(add_nodes, [src, dst, spec])
-    t = open(dst, encoding='utf-8').read() if code == 0 and os.path.exists(dst) else ''
-    sc = model.scene(t) if t else None
+    t = load(dst) if code == 0 and os.path.exists(dst) else None
+    sc = model.scene(t) if t is not None else None
     b = sc and sc.boxes.get(160)
     moved = sc and {n: round(sc.boxes[n][1] - r[1]) for n, r in sc0.boxes.items() if n in sc.boxes and sc.boxes[n] != r}
-    f, w, rep_ = checked(t, tmp, 'nt3.svg') if t else (-1, -1, '')
+    f, w, rep_ = checked(t, tmp, 'nt3.svg') if t is not None else (-1, -1, '')
     check(b is not None and add_nodes.next_to(b[:2], b[2], b[3], sc.boxes[103]) and 'PUSH room next to #103 for #160' in out
           and 'PROBLEM' not in out and moved and max(abs(v) for v in moved.values()) <= 100 and model.count_arrows(t) == model.count_arrows(ex) + 1
           and f == 0, 'I. a closing PR lands next to its issue after a small push (%s; moved %s)' % (b, moved)
@@ -436,134 +452,131 @@ def finish_scope_cases(tmp):
     (BBB_NO_PUSH), so #121 -> #122 has no room for its label (a whole-chart pass would push the boxes apart, case B); add_nodes.py
     then adds a box beside #100 and leaves #121, #122 and every old arrow as they were."""
     import push
-    ex = open(EXAMPLE, encoding='utf-8').read()
     src, tight, dst, spec = (os.path.join(tmp, n) for n in ('fs.svg', 'fs1.svg', 'fs2.svg', 'fs.json'))
-    open(src, 'w', encoding='utf-8').write(ex)
+    shutil.copy(EXAMPLE, src)
     os.environ['BBB_NO_PUSH'] = '1'
     try:
         call(move, [src, tight, '122@1774,='])
     finally:
         del os.environ['BBB_NO_PUSH']
-    t0 = open(tight, encoding='utf-8').read() if os.path.exists(tight) else ''
+    t0 = load(tight) if os.path.exists(tight) else None
     open(spec, 'w').write('{"repo": "acme/shop", "boxes": [{"num": 170, "state": "open", "title": "a follow-up far from the rest", '
                           '"meta": "opened 2026-01-07 · still open", "near": 100, "frame": ""}], '
                           '"arrows": [{"from": 100, "to": 170, "kind": "follow-up"}]}')
     code, out = call(add_nodes, [tight, dst, spec])
-    t = open(dst, encoding='utf-8').read() if code == 0 and os.path.exists(dst) else ''
-    before = {model.svgmeta_arrow(ln): ln for ln in t0.split('\n') if svgmeta.is_arrow(ln)}
-    after = {model.svgmeta_arrow(ln): ln for ln in t.split('\n') if svgmeta.is_arrow(ln)}
-    b0, b1 = model.scene(t0).boxes if t0 else {}, model.scene(t).boxes if t else {}
-    check(t0 and (121, 122, 'closed by') in push.needing_room(t0) and t and (100, 170, 'follow-up') in after
+    t = load(dst) if code == 0 and os.path.exists(dst) else None
+    before = {dom.key(p): p.get('d') for p in t0.arrows()} if t0 is not None else {}
+    after = {dom.key(p): p.get('d') for p in t.arrows()} if t is not None else {}
+    b0, b1 = (t0.box_rects() if t0 is not None else {}), (t.box_rects() if t is not None else {})
+    check(t0 is not None and (121, 122, 'closed by') in push.needing_room(t0) and t is not None and (100, 170, 'follow-up') in after
           and all(b1.get(n) == r for n, r in b0.items()) and after.get((121, 122, 'closed by')) == before.get((121, 122, 'closed by')),
           'J. add_nodes.py leaves an old arrow with no room for its label, and its boxes, as they were'
           + ('' if code == 0 else ':\n' + out))
-
-
-def collapse_rect(d):
-    return d['x'], d['y'], d['w'], d['h']
 
 
 def low_note_cases(tmp):
     """Rule of model.route_arrows: a low-importance arrow routed now whose path is crazy is not drawn: a note on its tail box and
     a "nopath" record; one a push cut (Pending.keep) and a stronger kind are drawn as always. route.CRAZY_OVERSHOOT -1 makes every
     path crazy, so the case does not hang on one picture's geometry."""
-    ex = open(EXAMPLE, encoding='utf-8').read()
+    ex = load(EXAMPLE)
     n0 = model.count_arrows(ex)
     keep = route.CRAZY_OVERSHOOT
     route.CRAZY_OVERSHOOT = -1
     try:
-        t, p = model.new_arrow(ex, 122, 100, 'related')
-        res = model.route_arrows(t, [p])
-        t2, q = model.new_arrow(ex, 122, 100, 'led to')
-        res2 = model.route_arrows(t2, [q])
-        lines = ex.split('\n')
-        i = next(i for i, ln in enumerate(lines) if (model.svgmeta_arrow(ln) or ())[:2] == (111, 112))
-        t3, pend = model.take_out(ex, [i], keep={i})
-        res3 = model.route_arrows(t3, pend)
+        t = ex.copy()
+        res = model.route_arrows(t, [model.new_arrow(t, 122, 100, 'related')])
+        t2 = ex.copy()
+        res2 = model.route_arrows(t2, [model.new_arrow(t2, 122, 100, 'led to')])
+        t3 = ex.copy()
+        el = next(p for p in t3.arrows() if (dom.key(p) or ())[:2] == (111, 112))
+        res3 = model.route_arrows(t3, model.take_out(t3, [el], keep=[el]))
     finally:
         route.CRAZY_OVERSHOOT = keep
-    bl = svg_state_blocks(res.text)
-    nb = res.text[bl[122][0]:bl[122][1]]
-    meta = svgmeta.read(res.text) or {}
-    check(res.noted and res.noted[0][:3] == (122, 100, 'related') and model.count_arrows(res.text) == n0
-          and re.search(r'<text class="note"[^>]*>Related: <a [^>]*>.*?#100</tspan></a>\.</text>', nb) is not None
+    notes = [dom.visible(x) for x in t.box(122) if dom.tag(x) == 'text' and x.get('class') == 'note']
+    linked = any(a.get('href', '').endswith('/100') for x in t.box(122) if x.get('class') == 'note' for a in x.iter(dom.T('a')))
+    meta = svgmeta.read(t) or {}
+    check(res.noted and res.noted[0][:3] == (122, 100, 'related') and model.count_arrows(t) == n0 and 'Related: #100.' in notes and linked
           and any((x['from'], x['to']) == (122, 100) and x['reason'].startswith(model.NOTED) for x in meta.get('nopath', [])),
           'H. a new related arrow with a crazy path: not drawn, "Related: #100." on #122, in nopath (%s)' % (res.noted,))
-    check(not res2.noted and model.count_arrows(res2.text) == n0 + 1, 'H. a new led to arrow with the same path is drawn')
-    check(not res3.noted and model.count_arrows(res3.text) == n0, 'H. a related arrow a push cut is routed again and drawn, never a note')
-
-
-def svg_state_blocks(text):
-    import svg_state
-    return svg_state.blocks(text)
+    check(not res2.noted and model.count_arrows(t2) == n0 + 1, 'H. a new led to arrow with the same path is drawn')
+    check(not res3.noted and model.count_arrows(t3) == n0, 'H. a related arrow a push cut is routed again and drawn, never a note')
 
 
 def resolved_cases(tmp):
     """svg_state.grey_resolved: a `blocked by` arrow whose blocker is closed or merged is grey, its label struck; one whose blocker is
     open keeps the normal style; idempotent; the blocker reopened gives the normal style back; check_diag.py sees no new FAIL or WARN."""
     import svg_state
+    E = dom.E
     red, grey = route.draw.EDGE['blocked by'][0], route.draw.RESOLVED[0]
 
     def box(n, x, word):
-        return ('<g id="n%d">\n<rect x="%d" y="200" width="260" height="80" rx="10" fill="#f8e8e4" stroke="%s" stroke-width="1.6"/>\n'
-                '<text class="pill" x="%d" y="227" text-anchor="middle" style="fill:#f8e8e4">%s</text>\n</g>' % (n, x, red, x + 220, word))
+        return dom.group({'id': 'n%d' % n}, [
+            E('rect', {'x': x, 'y': 200, 'width': '260', 'height': '80', 'rx': '10', 'fill': '#f8e8e4', 'stroke': red, 'stroke-width': '1.6'}),
+            E('text', {'class': 'pill', 'x': x + 220, 'y': 227, 'text-anchor': 'middle', 'style': 'fill:#f8e8e4'}, word)])
 
     def tiny(word2):                                    # #1 blocked by #2 (word2) and by #3 (open)
-        lines = ['<svg>', '<defs>', route.draw.marker_def('h-blocked', red), '</defs>', box(1, 100, 'open'), box(2, 440, word2), box(3, 900, 'open'),
-                 route.draw.arrow([(200, 280), (200, 360), (570, 360), (570, 280)], 'blocked by', 1, 2),
-                 route.draw.arrow([(300, 280), (300, 420), (1030, 420), (1030, 280)], 'blocked by', 1, 3)]
-        lines += route.draw.label('blocked by', 385, 360) + route.draw.label('blocked by', 665, 420)
-        lines += ['<!--legend-->', '<rect x="1300" y="190" width="500" height="100" rx="14" fill="#fbfaf6" stroke="#b9b3a8" stroke-width="1.2"/>',
-                  '<line x1="1316" y1="226" x2="1362" y2="226" stroke="%s" stroke-width="1.9" marker-end="url(#h-blocked)"/>' % red,
-                  '<text class="lgb" x="1374" y="230" style="font-size:12.5px">blocked by</text>',
-                  '<text class="lg" x="1500" y="230" style="font-size:12px">A cannot finish until B is done</text>',
-                  '<line x1="1316" y1="254" x2="1362" y2="254" stroke="#6e6a64" stroke-width="1.9" marker-end="url(#h-ref)"/>',
-                  '<!--/legend-->', '</svg>']
-        return '\n'.join(lines)
-    t = tiny('merged')
-    g, out = svg_state.grey_resolved(t)
-    gl = g.split('\n')
-    p12 = next(ln for ln in gl if 'data-to="2"' in ln)
-    p13 = next(ln for ln in gl if 'data-to="3"' in ln)
-    labs = [gl[i:i + 2] for i in range(len(gl)) if route.draw.label_at(gl, i)]
-    check(out == [(1, 2)] and 'stroke="%s"' % grey in p12 and 'url(#h-resolved)' in p12 and 'data-resolved="1"' in p12
-          and 'stroke="%s"' % red in p13 and 'url(#h-blocked)' in p13 and 'data-resolved' not in p13
-          and 'line-through' in labs[0][1] and 'stroke="%s"' % grey in labs[0][0] and 'line-through' not in labs[1][1]
-          and '<marker id="h-resolved"' in g and g.count('data-legend="resolved"') == 3 and 'height="128"' in g
-          and 'y1="282"' in g,                          # the legend row under it moved down one row
+        root = E('svg', {}, text='\n', tail=None)
+        root.append(E('defs', {}, children=[route.draw.marker_def('h-blocked', red)]))
+        d = dom.Doc(root)
+        for n, x, w in ((1, 100, 'open'), (2, 440, word2), (3, 900, 'open')):
+            d.add_box(box(n, x, w))
+        for pts, b, c in (([(200, 280), (200, 360), (570, 360), (570, 280)], 2, (385, 360)),
+                          ([(300, 280), (300, 420), (1030, 420), (1030, 280)], 3, (665, 420))):
+            el = route.draw.arrow(pts, 'blocked by', 1, b)
+            d.add_arrow(el)
+            d.add_label(route.draw.label('blocked by', c[0], c[1], None, el.get('id')))
+        root.append(dom.group({'id': 'legend'}, [
+            E('rect', {'x': '1300', 'y': '190', 'width': '500', 'height': '100', 'rx': '14', 'fill': '#fbfaf6', 'stroke': '#b9b3a8', 'stroke-width': '1.2'}),
+            E('line', {'x1': '1316', 'y1': '226', 'x2': '1362', 'y2': '226', 'stroke': red, 'stroke-width': '1.9', 'marker-end': 'url(#h-blocked)'}),
+            E('text', {'class': 'lgb', 'x': '1374', 'y': '230', 'style': 'font-size:12.5px'}, 'blocked by'),
+            E('text', {'class': 'lg', 'x': '1500', 'y': '230', 'style': 'font-size:12px'}, 'A cannot finish until B is done'),
+            E('line', {'x1': '1316', 'y1': '254', 'x2': '1362', 'y2': '254', 'stroke': '#6e6a64', 'stroke-width': '1.9', 'marker-end': 'url(#h-ref)'})]))
+        d._index()
+        return d
+    g = tiny('merged')
+    out = svg_state.grey_resolved(g)
+    p12, p13 = g.arrow((1, 2, 'blocked by')), g.arrow((1, 3, 'blocked by'))
+    l12, l13 = dom.label_parts(g.label_of(p12)), dom.label_parts(g.label_of(p13))
+    leg = list(g.legend_g)
+    check(out == [(1, 2)] and p12.get('stroke') == grey and p12.get('marker-end') == 'url(#h-resolved)' and p12.get('data-resolved') == '1'
+          and p13.get('stroke') == red and p13.get('marker-end') == 'url(#h-blocked)' and p13.get('data-resolved') is None
+          and 'line-through' in l12[1][0].get('style') and l12[0].get('stroke') == grey and 'line-through' not in l13[1][0].get('style')
+          and any(m.get('id') == 'h-resolved' for m in g.root.iter(dom.T('marker')))
+          and sum(1 for e in leg if e.get('data-legend') == 'resolved') == 3 and leg[0].get('height') == '128'
+          and leg[-1].get('y1') == '282',                    # the legend row under it moved down one row
           'G. blocked by a merged #2: grey path, grey head, struck label; blocked by an open #3: normal; one legend row (%s)' % (out,))
-    check(svg_state.grey_resolved(g)[0] == g, 'G. grey_resolved is idempotent')
-    back, out = svg_state.grey_resolved(g.replace('>merged<', '>open<'))
-    check(out == [] and back.replace(route.draw.marker_def('h-resolved', grey) + '\n', '') == tiny('open'),
-          'G. #2 reopened: every arrow, label and the legend as before (the grey arrowhead def stays)')
-    ex = open(EXAMPLE, encoding='utf-8').read()          # the checker on a real picture: #121 blocked by #120, then #120 closed
-    a, b = svg_state.blocks(ex)[120]
-    closed = ex[:a] + ex[a:b].replace('>open<', '>closed<') + ex[b:]
-    f0, w0, _ = checked(closed, tmp, 'res0.svg')
-    grey_ex, out = svg_state.grey_resolved(closed)
-    f1, w1, rep = checked(grey_ex, tmp, 'res1.svg')
+    before = g.text()
+    svg_state.grey_resolved(g)
+    check(g.text() == before, 'G. grey_resolved is idempotent')
+    next(t for t in g.box(2) if t.get('class') == 'pill').text = 'open'
+    out = svg_state.grey_resolved(g)
+    defs = g.root.find(dom.T('defs'))
+    for m in [m for m in defs if m.get('id') == 'h-resolved']:
+        defs.remove(m)                                       # the grey arrowhead def stays; the rest is as before
+    check(out == [] and g.text() == tiny('open').text(), 'G. #2 reopened: every arrow, label and the legend as before')
+    ex = load(EXAMPLE)                                       # the checker on a real picture: #121 blocked by #120, then #120 closed
+    next(t for t in ex.box(120) if t.get('class') == 'pill' and t.text == 'open').text = 'closed'
+    f0, w0, _ = checked(ex, tmp, 'res0.svg')
+    out = svg_state.grey_resolved(ex)
+    f1, w1, rep = checked(ex, tmp, 'res1.svg')
     check(out == [(121, 120)] and (f1, w1) == (f0, w0), 'G. check_diag.py: the grey arrow adds no FAIL or WARN (%s -> %s)' % ((f0, w0), (f1, w1))
           + ('' if (f1, w1) == (f0, w0) else ':\n' + rep))
 
 
 def _inflate_ok(before, after, frame):
-    """The invariants of frames.inflate between two texts: every arrow orthogonal; the same pairs of arrows cross, among the arrows
-    that do not cross the frame border (one that does may take a corridor step); every box keeps its size; the boxes outside the
-    frame moved by at most two amounts (pushed on one side, or not)."""
+    """The invariants of frames.inflate between two documents: every arrow orthogonal; the same pairs of arrows cross, among the
+    arrows that do not cross the frame border (one that does may take a corridor step); every box keeps its size; the boxes outside
+    the frame moved by at most two amounts (pushed on one side, or not)."""
     import itertools
-    def arrows(t):
-        out = {}
-        for ln in t.split('\n'):
-            at = svgmeta.is_arrow(ln) and svgmeta.arrow_of(ln)
-            if at:
-                out[at[:2]] = route.straight(model.arrow_points(ln))
-        return out
-    a0, a1 = arrows(before), arrows(after)
+
+    def arrows_of(doc):
+        return {dom.key(p)[:2]: route.straight(dom.points(p)) for p in doc.arrows() if dom.key(p)}
+    a0, a1 = arrows_of(before), arrows_of(after)
     b0 = model.scene(before).boxes
     same_side = lambda k: route.holds(frame, b0[k[0]]) == route.holds(frame, b0[k[1]])   # an arrow across the border may take a step
     a0 = {k: v for k, v in a0.items() if same_side(k)}
     a1 = {k: v for k, v in a1.items() if k in a0}
-    orth = all(abs(p[0] - q[0]) < .01 or abs(p[1] - q[1]) < .01 for pts in arrows(after).values() for p, q in zip(pts, pts[1:]))
+    orth = all(abs(p[0] - q[0]) < .01 or abs(p[1] - q[1]) < .01 for pts in arrows_of(after).values() for p, q in zip(pts, pts[1:]))
     cross = lambda arr: {(u, v) for u, v in itertools.combinations(sorted(arr), 2)
                          if route._crossings(route.segments(arr[u]), route.segments(arr[v]))}
     b1 = model.scene(after).boxes

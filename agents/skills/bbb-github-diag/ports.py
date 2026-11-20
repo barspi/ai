@@ -21,7 +21,7 @@ becomes straight when one of its boxes moves up or down by the jog.
 A pinned arrow (a route the user chose: svgmeta.is_pinned) keeps its path, and A leaves its side alone. Nothing is written when an
 arrow disappeared or more arrows became invalid (exit 1).
 """
-import math, os, re, sys, tempfile
+import copy, math, os, sys, tempfile
 from typing import NamedTuple
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -101,28 +101,29 @@ def plan(sc, arrows):
     return {line: (sa, span[line, 0], sb, span[line, 1]) for line, (sa, sb) in sides.items()}
 
 
-def route_all(text, arrows):
+def route_all(doc, arrows):
     """B applied: every arrow of `arrows` routed again inside its planned spans, the most important and the shortest first (as
-    move.py). Returns (text, {'planned': n, 'free': n, 'kept': n})."""
-    lines = text.split('\n')
-    taken = {d.line: move.take_out(lines, d.line) for d in arrows}
-    sc, _ = model.read('\n'.join(l for k, l in enumerate(lines) if not any(k in t for t in taken.values())))
-    spans = plan(sc, arrows)
-    reach = lambda d: sum(abs(p - q) for p, q in zip(centre(sc.boxes[d.a]), centre(sc.boxes[d.b])))
+    move.py). Changes doc; returns {'planned': n, 'free': n, 'kept': n}."""
+    count = {'planned': 0, 'free': 0, 'kept': 0}
+    probe = doc.copy()
+    model.take_out(probe, [probe.arrows()[d.line] for d in arrows])
+    sc0, _ = model.read(probe)
+    spans = plan(sc0, arrows)
+    reach = lambda d: sum(abs(p - q) for p, q in zip(centre(sc0.boxes[d.a]), centre(sc0.boxes[d.b])))
     order = sorted(arrows, key=lambda d: (-draw.IMPORTANCE.get(d.kind, 2), reach(d)))
-    paths, count = {}, {'planned': 0, 'free': 0, 'kept': 0}
-    for d in order:
+
+    def one(sc, d, old):
         sa, span_a, sb, span_b = spans[d.line]
         pts = route.route(sc, d.a, d.b, sa, sb, span_a=span_a, span_b=span_b)
         how = 'planned'
         if not pts:
             pts, how = route.route(sc, d.a, d.b, '*', '*'), 'free'
         if not pts:
-            pts, how = model.arrow_points(lines[d.line]), 'kept'
+            pts, how = old, 'kept'
         count[how] += 1
-        sc.arrows.append(list(pts))
-        paths[d.line] = pts
-    return _write(lines, arrows, taken, paths, sc), count
+        return pts
+    _routed(doc, order, one)
+    return count
 
 
 def ends(doc):
@@ -159,83 +160,59 @@ def crossing_pairs(doc):
             if e.arrow != f.arrow and route._crossings(segs(e), segs(f))]
 
 
-def label_fails(text):
-    """Labels with no good place once the jump arcs are drawn (hops.py, then model.relabel with the checker's 20px of shaft)."""
-    return len(model.relabel(hops.add_hops(text)[0], hop_pad=20)[2])
+def label_fails(doc):
+    """Labels with no good place once the jump arcs are drawn (hops.py, then model.relabel with the checker's 20px of shaft), on a
+    copy."""
+    t = doc.copy()
+    hops.add_hops(t)
+    return len(model.relabel(t, hop_pad=20)[1])
 
 
-def score(text, group):
+def score(doc, group):
     """What a drawing of one side is judged by, smaller is better: (labels with no place, path cost of the side's arrows)."""
-    sc, info = model.read(text)
+    sc, _ = model.read(doc)
     pairs = {(e.arrow.a, e.arrow.b) for e in group}
-    cost = sum(route.path_cost(sc, model.arrow_points(ln), *at[:2]) for ln in info['lines']
-               for at in [svgmeta.is_arrow(ln) and svgmeta.arrow_of(ln)] if at and at[:2] in pairs)
-    return label_fails(text), cost
+    cost = sum(route.path_cost(sc, pts, *at[:2]) for p, pts in zip(doc.arrows(), sc.arrows)
+               for at in [dom.key(p)] if at and at[:2] in pairs)
+    return label_fails(doc), cost
 
 
-def reorder(text, group, key=far_key):
-    """A: the text with the arrows of one side routed again in `key` order, each confined to the part of the side past the slot of
-    the arrow before it and short of the room the arrows after it need, and their labels placed again; None when one of them finds
-    no path."""
-    lines = text.split('\n')
-    taken = {e.arrow.line: move.take_out(lines, e.arrow.line) for e in group}
-    sc, _ = model.read('\n'.join(l for k, l in enumerate(lines) if not any(k in t for t in taken.values())))
-    end = route._side_cells(sc.boxes[group[0].box], group[0].side, 20)[1]   # the last slot of the side (route.side_set)
-    paths, after = {}, -math.inf
-    for k, e in enumerate(sorted(group, key=key)):
-        span = (after + SLOT_GAP, end - (len(group) - 1 - k) * SLOT_GAP)
-        a, b = e.arrow.a, e.arrow.b
-        if e.end == 'tail':
-            pts = route.route(sc, a, b, e.side, '*', span_a=span)
-        else:
-            pts = route.route(sc, a, b, '*', e.side, span_b=span)
-        if not pts:
-            return None
-        sc.arrows.append(list(pts))
-        paths[e.arrow.line], after = pts, along(pts[0] if e.end == 'tail' else pts[-1], e.side)
-    return _write(lines, [e.arrow for e in group], taken, paths, sc)
+def reorder(doc, group, key=far_key):
+    """A, on a copy of doc: the arrows of one side routed again in `key` order, each confined to the part of the side past the slot of
+    the arrow before it and short of the room the arrows after it need, and their labels placed again. Returns the copy, or None when
+    one of them finds no path."""
+    t = doc.copy()
+    sc0, _ = model.read(t)
+    end = route._side_cells(sc0.boxes[group[0].box], group[0].side, 20)[1]   # the last slot of the side (route.side_set)
+    order = sorted(group, key=key)
+    state = {'after': -math.inf, 'k': 0}
+
+    def one(sc, d, old):
+        e = next(e for e in order if e.arrow == d)
+        k = order.index(e)
+        span = (state['after'] + SLOT_GAP, end - (len(group) - 1 - k) * SLOT_GAP)
+        a, b = d.a, d.b
+        pts = route.route(sc, a, b, e.side, '*', span_a=span) if e.end == 'tail' else route.route(sc, a, b, '*', e.side, span_b=span)
+        if pts:
+            state['after'] = along(pts[0] if e.end == 'tail' else pts[-1], e.side)
+        return pts
+    return t if _routed(t, [e.arrow for e in order], one) is not None else None
 
 
-def _write(lines, arrows, taken, paths, sc):
-    """The lines with each arrow's path replaced and its label placed again, where its old label was (before the legend when it had
-    none)."""
-    label = {}
-    for d in arrows:
-        lab = route.place_label_any(sc, paths[d.line], d.kind)
-        if lab:
-            w, (dx, dy) = draw.label_width(d.kind), lab[2] or (0, 0)
-            sc.labels.append((lab[0] + dx - w / 2, lab[1] + dy - 9, w, 18))
-            label[d.line] = draw.label(d.kind, lab[0], lab[1], lab[2])
-    at = {t[1]: i for i, t in taken.items() if len(t) > 1}               # first line of an old label -> its arrow's line
-    gone = {k for t in taken.values() for k in t}
-    homeless = [l for i, t in taken.items() if len(t) == 1 for l in label.get(i, [])]
-    out = []
-    for k, l in enumerate(lines):
-        if k in paths:
-            out.append(re.sub(r'd="[^"]*"', 'd="M%s"' % ' L'.join('%s,%s' % (draw.fmt(x), draw.fmt(y)) for x, y in paths[k]), l, count=1))
-        elif k in gone:
-            out += label.get(at.get(k), [])
-        else:
-            if l == '<!--legend-->':
-                out, homeless = out + homeless, []
-            out.append(l)
-    return '\n'.join(out[:-2] + homeless + out[-2:])
-
-
-def untangle(text):
-    """A on every side where two arrows cross, kept when it scores better. Returns (text, [one line per side changed])."""
+def untangle(doc):
+    """A on every side where two arrows cross, kept when it scores better. Changes doc; returns [one line per side changed]."""
     done = []
-    for key in sorted({(e.box, e.side) for e, _ in crossing_pairs(text)}):
-        group = groups(text).get(key)                                     # read again: line numbers move after each change
+    for key in sorted({(e.box, e.side) for e, _ in crossing_pairs(doc)}):
+        group = groups(doc).get(key)                                      # read again: arrow places move after each change
         if not group or any(e.arrow.pinned for e in group):
             continue
-        new = reorder(text, group)
-        if new and model.count_arrows(new) == model.count_arrows(text) and score(new, group) < score(text, group):
-            before, after = score(text, group)[1], score(new, group)[1]
-            text = new
+        new = reorder(doc, group)
+        if new is not None and model.count_arrows(new) == model.count_arrows(doc) and score(new, group) < score(doc, group):
+            before, after = score(doc, group)[1], score(new, group)[1]
+            doc.take(new)
             done.append('#%d %s side: order %s (cost %.0f -> %.0f)' % (key + (', '.join(
                 '#%d' % e.other for e in sorted(group, key=far_key)), before, after)))
-    return text, done
+    return done
 
 
 def main():
@@ -243,32 +220,63 @@ def main():
     check = '--check' in sys.argv
     if len(args) != (1 if check else 2):
         sys.exit(__doc__)
-    text = open(args[0], encoding='utf-8').read()
+    doc = dom.load(args[0])
     if check:
-        for e, f in crossing_pairs(text):
+        for e, f in crossing_pairs(doc):
             print('#%d -> #%d and #%d -> #%d: both on the %s side of #%d, and they cross'
                   % (e.arrow.a, e.arrow.b, f.arrow.a, f.arrow.b, e.side, e.box))
         return
-    arrows = [d for d in drawn(text) if not d.pinned]
-    res, count = route_all(text, arrows)
+    start = doc.copy()
+    arrows = [d for d in drawn(doc) if not d.pinned]
+    count = route_all(doc, arrows)
     print('B: %(planned)d arrows routed in their planned spans, %(free)d routed freely, %(kept)d kept their path' % count)
-    print('B left %d pairs of arrows of one side crossing' % len(crossing_pairs(res)))
-    res, done = untangle(res)
+    print('B left %d pairs of arrows of one side crossing' % len(crossing_pairs(doc)))
+    done = untangle(doc)
     print('\n'.join('A: ' + d for d in done) or 'A: no side changed')
-    res, aligned = straighten.straighten(res)[:2]
+    import straighten
+    aligned = straighten.straighten(doc)[0]
     print('straighten: %d Z arrows made straight by moving a box' % len(aligned))
-    res = hops.add_hops(res)[0]
-    res, _, bad = model.relabel(res, hop_pad=20)
-    res, _, nolab = model.label_missing(res, [(d.a, d.b) for d in arrows])
-    if model.repair(res, count_only=True)[1] > model.repair(text, count_only=True)[1] or model.count_arrows(res) != model.count_arrows(text):
+    hops.add_hops(doc)
+    _, bad = model.relabel(doc, hop_pad=20)
+    _, nolab = model.label_missing(doc, [(d.a, d.b) for d in arrows])
+    if model.repair(doc, count_only=True)[0] > model.repair(start, count_only=True)[0] or model.count_arrows(doc) != model.count_arrows(start):
         print('REFUSED: an arrow disappeared or became invalid. Nothing written.')
         sys.exit(1)
-    open(args[1], 'w', encoding='utf-8').write(res)
+    doc.write(args[1])
     for x, y, why in bad:
         print('PROBLEM label near (%d,%d): %s' % (x, y, why))
     for x in nolab:
         print('PROBLEM', model.no_label(x))
-    print('%d pairs of arrows of one side still cross (check_diag.py lists them)' % len(crossing_pairs(res)))
+    print('%d pairs of arrows of one side still cross (check_diag.py lists them)' % len(crossing_pairs(doc)))
+
+
+def _routed(doc, arrows, route_fn):
+    """Take the arrows (Drawn, `line` their place in doc.arrows()) out with their labels, route each in the picture as it becomes
+    (route_fn(sc, d, old points) -> points or None), and put each back with its new path and a label placed again. None when route_fn
+    gives no path for one (the caller's document is a copy then)."""
+    els = doc.arrows()
+    old = {d.line: dom.points(els[d.line]) for d in arrows}
+    pend = {(p.a, p.b, p.kind): p for p in model.take_out(doc, [els[d.line] for d in arrows])}
+    sc, _ = model.read(doc)
+    paths = {}
+    for d in arrows:
+        pts = route_fn(sc, d, old[d.line])
+        if pts is None:
+            return None
+        sc.arrows.append(list(pts))
+        paths[d.line] = pts
+    for d in arrows:
+        p = pend[(d.a, d.b, d.kind)]
+        el = copy.deepcopy(p.el)
+        dom.set_points(el, paths[d.line])
+        lab = route.place_label_any(sc, paths[d.line], d.kind)
+        label = None
+        if lab:
+            w, (dx, dy) = draw.label_width(d.kind), lab[2] or (0, 0)
+            sc.labels.append((lab[0] + dx - w / 2, lab[1] + dy - 9, w, 18))
+            label = draw.label(d.kind, lab[0], lab[1], lab[2], el.get('id'))
+        model._put(doc, p, el, label)
+    return paths
 
 
 if __name__ == '__main__':

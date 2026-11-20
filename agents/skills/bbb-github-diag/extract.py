@@ -5,7 +5,7 @@ usage: extract.py IN.svg OUT.svg --keep N,N,... [--title TEXT] [--tab-title TEXT
 
 Built by selecting from the finished diagram, never by drawing again (SKILL.md, "Extracts"): every kept box, pop-up, link, label and arrow
 route is the one the user saw and approved.
-1. Every arrow with an end on a box that is not kept goes, with its label (move.take_out). Arrows between kept boxes stay as they are.
+1. Every arrow with an end on a box that is not kept goes, with its label (dom.Doc.remove_arrow). Arrows between kept boxes stay as they are.
 2. The boxes that are not kept go, with their pop-ups and hover rules (collapse.remove_boxes).
 3. A frame that holds no kept box goes, with its title. A frame that lost boxes shrinks to what it still holds: its kept boxes and the
    arrows that run between two of them, plus the frame's old margins on each side, never beyond its old border (so it cannot run
@@ -20,110 +20,100 @@ A number in --keep that is not a box of IN is printed and skipped. Run check_dia
 import os, re, sys, tempfile
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import collapse, draw, hops, model, move, refresh_scripts, route, svgmeta
+import collapse, dom, draw, hops, model, move, refresh_scripts, route, svgmeta
 
 
-def extract(text, keep, title=None, no_legend=False, tab_title=None):
-    """Returns (text, report lines)."""
+def extract(doc, keep, title=None, no_legend=False, tab_title=None):
+    """Cut the extract out of doc (module docstring). Changes doc; returns report lines."""
     report = []
-    lines, box, _, _ = collapse.parse(text)
-    box0 = dict(box)                                       # the boxes as the full diagram has them (old frame margins)
-    missing = sorted(n for n in keep if n not in box)
+    box0 = doc.box_rects()                                 # the boxes as the full diagram has them (old frame margins)
+    missing = sorted(n for n in keep if n not in box0)
     keep = set(keep) - set(missing)
     for n in missing:
         report.append('not in the diagram, skipped: #%d' % n)
-    where0 = svgmeta.drawn_frames(text)
+    where0 = svgmeta.drawn_frames(doc)
     # 1. arrows with an end outside the kept set, with their labels
-    gone = set()
-    for i, ln in enumerate(lines):
-        at = svgmeta.is_arrow(ln) and svgmeta.arrow_of(ln)
-        if svgmeta.is_arrow(ln) and (not at or at[0] not in keep or at[1] not in keep):
-            gone.update(move.take_out(lines, i))
-    text = '\n'.join(l for k, l in enumerate(lines) if k not in gone)
+    for p in doc.arrows():
+        at = dom.key(p)
+        if not at or at[0] not in keep or at[1] not in keep:
+            doc.remove_arrow(p)
     # 2. boxes
-    text = collapse.remove_boxes(text, sorted(n for n in box if n not in keep))
+    collapse.remove_boxes(doc, sorted(n for n in box0 if n not in keep))
     # 3. frames
-    lines, box, _, frames = collapse.parse(text)
-    sc, _ = model.read(text)
-    arrows = [(svgmeta.arrow_of(l), route.straight(model.arrow_points(l))) for l in lines if svgmeta.is_arrow(l) and svgmeta.arrow_of(l)]
-    drop = set()
-    for f in frames:
-        had = [n for n, name in where0.items() if name == f['name']]
+    box = doc.box_rects()
+    arrows = [(dom.key(p), route.straight(dom.points(p))) for p in doc.arrows() if dom.key(p)]
+    for f in doc.frames():
+        name = dom.frame_name(f)
+        had = [n for n, nm in where0.items() if nm == name]
         now = [n for n in had if n in keep]
         if not now:
-            drop.update((f['rl'], f['tl']))
-            report.append('frame dropped (no kept box): %s' % f['name'])
+            doc.frames_g.remove(f)
+            report.append('frame dropped (no kept box): %s' % name)
             continue
         if len(now) == len(had):
-            report.append('frame kept whole: %s (%d boxes)' % (f['name'], len(now)))
+            report.append('frame kept whole: %s (%d boxes)' % (name, len(now)))
             continue
         xs, ys = [], []
         for n in now:
-            b = box[n]
-            xs += [b['x'], b['x'] + b['w']]
-            ys += [b['y'], b['y'] + b['h']]
-        for at, p in arrows:
+            bx, by, bw, bh = box[n]
+            xs += [bx, bx + bw]
+            ys += [by, by + bh]
+        for at, pts in arrows:
             if at[0] in now and at[1] in now:
-                xs += [x for x, _ in p]
-                ys += [y for _, y in p]
+                xs += [x for x, _ in pts]
+                ys += [y for _, y in pts]
         # the old margins: from the old frame border to its old boxes, each side
-        x, y, w, h = f['x'], f['y'], f['w'], f['h']
-        ob = [b0 for n, b0 in box0.items() if n in had]
-        ml = min(MARGIN, min(b0['x'] for b0 in ob) - x)          # capped: an old frame may have kept room for boxes that are gone
-        mr = min(MARGIN, x + w - max(b0['x'] + b0['w'] for b0 in ob))
-        mt = min(b0['y'] for b0 in ob) - y                         # the top margin holds the frame title: kept as it was
-        mb = min(MARGIN, y + h - max(b0['y'] + b0['h'] for b0 in ob))
+        x, y, w, h = dom.frame_rect(f)
+        ob = [box0[n] for n in had]
+        ml = min(MARGIN, min(b[0] for b in ob) - x)              # capped: an old frame may have kept room for boxes that are gone
+        mr = min(MARGIN, x + w - max(b[0] + b[2] for b in ob))
+        mt = min(b[1] for b in ob) - y                             # the top margin holds the frame title: kept as it was
+        mb = min(MARGIN, y + h - max(b[1] + b[3] for b in ob))
         nx0, ny0 = max(x, min(xs) - ml), max(y, min(ys) - mt)
         nx1, ny1 = min(x + w, max(xs) + mr), min(y + h, max(ys) + mb)
-        r = lines[f['rl']]
-        for k, v in (('x', nx0), ('y', ny0), ('width', nx1 - nx0), ('height', ny1 - ny0)):
-            r = re.sub(r'\b%s="[\d.-]+"' % k, '%s="%s"' % (k, collapse.fmt(v)), r, count=1)
-        lines[f['rl']] = r
-        lines[f['tl']] = move.shift_line(lines[f['tl']], nx0 - x, ny0 - y)
-        report.append('frame shrunk: %s (%d of %d boxes)' % (f['name'], len(now), len(had)))
-    text = '\n'.join(l for k, l in enumerate(lines) if k not in drop)
-    if no_legend and '<!--legend-->' in text:               # its markers stay (empty), so later scripts still find its place
-        text = re.sub(r'(<!--legend-->).*?(<!--/legend-->)', r'\1\n\2', text, count=1, flags=re.S)
+        dom.set_frame_rect(f, (nx0, ny0, nx1 - nx0, ny1 - ny0))
+        report.append('frame shrunk: %s (%d of %d boxes)' % (name, len(now), len(had)))
+    if no_legend and doc.legend_g is not None:             # the legend group stays (empty), so later steps still find its place
+        doc.legend_g[:] = []
         report.append('legend left out')
-    text, tidy = draw.set_header(text, None)                # no lines on which way arrows run (header, legend)
-    report += tidy
+    report += draw.set_header(doc, None)                   # no lines on which way arrows run (header, legend)
     # 4. arcs, crosses, title, canvas, scripts
-    text, _, _ = hops.add_hops(text)
+    hops.add_hops(doc)
     if title:
-        text = re.sub(r'(<text class="h1"[^>]*>).*?(</text>)', lambda m: m.group(1) + draw.esc(title) + m.group(2), text, count=1, flags=re.S)
+        h1 = next((t for t in doc.root if dom.tag(t) == 'text' and t.get('class') == 'h1'), None)
+        if h1 is not None:
+            h1[:] = []
+            h1.text = title
     tab = tab_title or title
-    if tab:                                                 # the browser tab: the <title> right under the root <svg> (line 2)
-        text = re.sub(r'\A(<svg[^>]*>\n)<title>.*?</title>', lambda m: m.group(1) + '<title>%s</title>' % draw.esc(tab), text, count=1, flags=re.S)
-    lines, box, _, frames = collapse.parse(text)
-    right = [b['x'] + b['w'] for b in box.values()] + [f['x'] + f['w'] for f in frames]
-    bottom = [b['y'] + b['h'] for b in box.values()] + [f['y'] + f['h'] for f in frames]
-    if '<!--legend-->' in lines:                            # the legend keeps its top; its right edge moves to the drawing's
-        a, z = lines.index('<!--legend-->'), lines.index('<!--/legend-->')
-        rects = [re.match(r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"', ln) for ln in lines[a:z]]
-        rects = [(float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))) for m in rects if m]
-        if rects:
-            dx = max(right) - max(x + w for x, _, w, _ in rects)
-            if dx < 0:
-                lines[a:z] = [move.shift_line(ln, dx, 0) for ln in lines[a:z]]
-                rects = [(x + dx, y, w, h) for x, y, w, h in rects]
-            right += [x + w for x, _, w, _ in rects]
-            bottom += [y + h for _, y, _, h in rects]
-        text = '\n'.join(lines)
+    if tab:                                                 # the browser tab: the <title> right under the root <svg>
+        tt = doc.root.find(dom.T('title'))
+        if tt is not None:
+            tt.text = tab
+    box = doc.box_rects()
+    frames = [dom.frame_rect(f) for f in doc.frames()]
+    right = [b[0] + b[2] for b in box.values()] + [f[0] + f[2] for f in frames]
+    bottom = [b[1] + b[3] for b in box.values()] + [f[1] + f[3] for f in frames]
+    rects = [dom.rect_of(r) for r in doc.legend_g.iter(dom.T('rect'))] if doc.legend_g is not None else []
+    if rects:                                               # the legend keeps its top; its right edge moves to the drawing's
+        dx = max(right) - max(x + w for x, _, w, _ in rects)
+        if dx < 0:
+            dom.shift(doc.legend_g, dx, 0)
+            rects = [(x + dx, y, w, h) for x, y, w, h in rects]
+        right += [x + w for x, _, w, _ in rects]
+        bottom += [y + h for _, y, _, h in rects]
     W, H = int(max(right) + 60), int(max(bottom) + 60)
-    m = re.search(r'<svg[^>]*width="(\d+)" height="(\d+)" viewBox="0 0 (\d+) (\d+)"', text)
-    text = text.replace(m.group(0), m.group(0).replace('width="%s" height="%s" viewBox="0 0 %s %s"' % m.groups(),
-                                                       'width="%d" height="%d" viewBox="0 0 %d %d"' % (W, H, W, H)), 1)
-    text = re.sub(r'<rect x="0" y="0" width="[\d.]+" height="[\d.]+"', '<rect x="0" y="0" width="%d" height="%d"' % (W, H), text, count=1)
-    meta = svgmeta.read(text)                               # entries about two boxes need both boxes in the extract
+    doc.set_size(W, H)
+    meta = svgmeta.read(doc)                                # entries about two boxes need both boxes in the extract
     if meta:
         for key in ('nopath', 'accepted'):
             before = meta.get(key) or []
             meta[key] = [e for e in before if not (isinstance(e, dict) and 'from' in e) or (e['from'] in keep and e.get('to') in keep)]
             if len(meta[key]) < len(before):
                 report.append('metadata: %d %s entries name a box outside the extract, dropped' % (len(before) - len(meta[key]), key))
-        text = svgmeta.write(text, meta)
-    report.append('canvas %dx%d, %d boxes, %d arrows' % (W, H, len(box), sum(1 for l in lines if svgmeta.is_arrow(l))))
-    return refresh_scripts.refresh(text), report
+        svgmeta.write(doc, meta)
+    report.append('canvas %dx%d, %d boxes, %d arrows' % (W, H, len(box), len(doc.arrows())))
+    refresh_scripts.refresh(doc)
+    return report
 
 
 MARGIN = 60          # the most a shrunk frame keeps between its boxes and its left, right and bottom border
@@ -135,23 +125,6 @@ FGAP = 60            # between two satellite frames
 COLGAP = 200         # between two columns of boxes inside a satellite (SKILL.md: about 200px between neighbours)
 ROWGAP = 50          # between two boxes of one column
 FTOP, FSIDE, FBOTTOM = 60, 60, 40   # satellite frame margins (the top one holds the title)
-
-
-def _shift(line, dx, dy):
-    """One line of markup moved by dx, dy: attributes (move.shift_line) and the points of a path."""
-    line = move.shift_line(line, dx, dy)
-    if line.startswith('<path ') and ' d="' in line:
-        d = line.split(' d="', 1)[1].split('"', 1)[0]
-        nd = re.sub(r'(-?[\d.]+),(-?[\d.]+)', lambda m: '%s,%s' % (collapse.fmt(float(m.group(1)) + dx), collapse.fmt(float(m.group(2)) + dy)), d)
-        line = line.replace(' d="%s"' % d, ' d="%s"' % nd, 1)
-    return line
-
-
-def _canvas(text, W, H):
-    m = re.search(r'<svg[^>]*width="(\d+)" height="(\d+)" viewBox="0 0 (\d+) (\d+)"', text)
-    text = text.replace(m.group(0), m.group(0).replace('width="%s" height="%s" viewBox="0 0 %s %s"' % m.groups(),
-                                                       'width="%d" height="%d" viewBox="0 0 %d %d"' % (W, H, W, H)), 1)
-    return re.sub(r'<rect x="0" y="0" width="[\d.]+" height="[\d.]+"', '<rect x="0" y="0" width="%d" height="%d"' % (W, H), text, count=1)
 
 
 def _columns(nums, edges, y_of):
@@ -171,68 +144,67 @@ def _columns(nums, edges, y_of):
     return [sorted(cols[c], key=y_of) for c in sorted(cols)]
 
 
-def compact(text, anchor=None):
-    """Returns (text, report lines). Run on an extract (after extract())."""
+def compact(doc, anchor=None):
+    """Run on an extract (after extract()): the anchor frame moves whole to the top left, the other frames are drawn again compact
+    beside and below it, and their arrows are routed again. Changes doc; returns report lines."""
     report = []
-    lines, box, pop, frames = collapse.parse(text)
-    where = svgmeta.drawn_frames(text)
-    members = {f['name']: [n for n in box if where.get(n) == f['name']] for f in frames}
-    held = [f for f in frames if members[f['name']]]
+    box = doc.box_rects()
+    where = svgmeta.drawn_frames(doc)
+    frames = doc.frames()
+    members = {dom.frame_name(f): [n for n in box if where.get(n) == dom.frame_name(f)] for f in frames}
+    held = [f for f in frames if members[dom.frame_name(f)]]
     if not held:
-        return text, ['--compact: no frame holds a kept box, so there is no anchor frame; the extract is left as cut']
-    A = next((f for f in held if anchor and f['name'].startswith(anchor)), None) or max(held, key=lambda f: len(members[f['name']]))
-    inside = set(members[A['name']])
-    arrows = [(i, svgmeta.arrow_of(l)) for i, l in enumerate(lines) if svgmeta.is_arrow(l) and svgmeta.arrow_of(l)]
+        return ['--compact: no frame holds a kept box, so there is no anchor frame; the extract is left as cut']
+    A = next((f for f in held if anchor and dom.frame_name(f).startswith(anchor)), None) or max(held, key=lambda f: len(members[dom.frame_name(f)]))
+    an = dom.frame_name(A)
+    ax, ay, aw, ah = dom.frame_rect(A)
+    inside = set(members[an])
+    arrows = [(p, dom.key(p)) for p in doc.arrows() if dom.key(p)]
     # 1. the anchor frame and all it holds (boxes, pop-ups, its own arrows and their labels) move as one piece
-    hdr = [float(m.group(1)) for m in re.finditer(r'<text class="h[12]" x="[\d.]+" y="([\d.]+)"', text)]
-    dx, dy = LEFT - A['x'], (max(hdr) if hdr else 0) + 50 - A['y']
-    idx = {A['rl'], A['tl']}
+    hdr = [dom.num(t, 'y') for t in doc.root if dom.tag(t) == 'text' and t.get('class') in ('h1', 'h2')]
+    dx, dy = LEFT - ax, (max(hdr) if hdr else 0) + 50 - ay
+    dom.shift(A, dx, dy)
     for n in inside:
-        idx.update(range(box[n]['a'], box[n]['b'] + 1))
-        if n in pop:
-            idx.update(range(pop[n][0], pop[n][1] + 1))
-    for i, at in arrows:
+        doc.move_box(n, dx, dy)
+    for p, at in arrows:
         if at[0] in inside and at[1] in inside:
-            idx.update(move.take_out(lines, i))
-    for k in idx:
-        lines[k] = _shift(lines[k], dx, dy)
-    ax0, ay0, ax1, ay1 = LEFT, A['y'] + dy, LEFT + A['w'], A['y'] + dy + A['h']
-    report.append('anchor frame moved whole to (%d, %d): %s (%d boxes)' % (ax0, ay0, A['name'], len(inside)))
+            dom.shift(p, dx, dy)
+            lab = doc.label_of(p)
+            if lab is not None:
+                dom.shift(lab, dx, dy)
+    ax0, ay0, ax1, ay1 = LEFT, ay + dy, LEFT + aw, ay + dy + ah
+    report.append('anchor frame moved whole to (%d, %d): %s (%d boxes)' % (ax0, ay0, an, len(inside)))
     # 2. the satellites, drawn again: a compact layout of each, then the frames right of the anchor, then below it
-    ycentre = {n: box[n]['y'] + dy + box[n]['h'] / 2 for n in inside}
+    box = doc.box_rects()
+    ycentre = {n: box[n][1] + box[n][3] / 2 for n in inside}
     sats = []
     free = [n for n in box if not where.get(n)]                # boxes in no frame: a group like a satellite, drawn without a frame
-    for f, nums in [(f, members[f['name']]) for f in held if f is not A] + ([(None, free)] if free else []):
+    for f, nums in [(f, members[dom.frame_name(f)]) for f in held if f is not A] + ([(None, free)] if free else []):
         own = [(a, b) for _, (a, b, _) in arrows if a in nums and b in nums]
         link = {n: [ycentre[o] for _, (a, b, _) in arrows for o in ((b,) if a == n else (a,) if b == n else ()) if o in ycentre] for n in nums}
-        cols = _columns(nums, own, lambda n: (sum(link[n]) / len(link[n]) if link[n] else 1e9, box[n]['y']))
+        cols = _columns(nums, own, lambda n: (sum(link[n]) / len(link[n]) if link[n] else 1e9, box[n][1]))
         pos, x = {}, FSIDE
         for c in cols:
             y = FTOP
             for n in c:
                 pos[n] = (x, y)
-                y += box[n]['h'] + ROWGAP
-            x += max(box[n]['w'] for n in c) + COLGAP
-        w = max(x - COLGAP + FSIDE, (collapse.tw(f['name'], 15) + 2 * FSIDE) if f else 0)   # never narrower than its title (ftl, 15px)
-        h = max(pos[n][1] + box[n]['h'] for n in nums) + FBOTTOM
+                y += box[n][3] + ROWGAP
+            x += max(box[n][2] for n in c) + COLGAP
+        w = max(x - COLGAP + FSIDE, (collapse.tw(dom.frame_name(f), 15) + 2 * FSIDE) if f is not None else 0)   # never narrower than its title
+        h = max(pos[n][1] + box[n][3] for n in nums) + FBOTTOM
         weight = sum(len(link[n]) for n in nums)
         sats.append(dict(f=f, pos=pos, w=w, h=h, weight=weight))
     sats.sort(key=lambda s: -s['weight'])                     # the most joined to the anchor go nearest its top-right
     # the legend first, at the top of the right column
     leg = None
-    if '<!--legend-->' in lines:
-        a, z = lines.index('<!--legend-->'), lines.index('<!--/legend-->')
-        rr = [re.match(r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"', ln) for ln in lines[a:z]]
-        rr = [tuple(float(v) for v in m.groups()) for m in rr if m]
-        if rr:
-            lx, ly = min(r[0] for r in rr), min(r[1] for r in rr)
-            lw, lh = max(r[0] + r[2] for r in rr) - lx, max(r[1] + r[3] for r in rr) - ly
-            leg = (a, z, lx, ly, lw, lh)
+    rr = [dom.rect_of(r) for r in doc.legend_g.iter(dom.T('rect'))] if doc.legend_g is not None else []
+    if rr:
+        lx, ly = min(r[0] for r in rr), min(r[1] for r in rr)
+        leg = (lx, ly, max(r[0] + r[2] for r in rr) - lx, max(r[1] + r[3] for r in rr) - ly)
     rx, ry = ax1 + GAP, ay0
     if leg:
-        a, z, lx, ly, lw, lh = leg
-        lines[a:z] = [move.shift_line(ln, rx - lx, ry - ly) for ln in lines[a:z]]
-        ry += lh + FGAP
+        dom.shift(doc.legend_g, rx - leg[0], ry - leg[1])
+        ry += leg[3] + FGAP
     bx, by = ax0, ay1 + GAP
     moves, col_right = {}, rx
     for s in sats:
@@ -244,46 +216,43 @@ def compact(text, anchor=None):
         else:                                                  # then the row below
             fx, fy = bx, by
             bx += s['w'] + FGAP
-        if f:
-            r = lines[f['rl']]
-            for k, v in (('x', fx), ('y', fy), ('width', s['w']), ('height', s['h'])):
-                r = re.sub(r'\b%s="[\d.-]+"' % k, '%s="%s"' % (k, collapse.fmt(v)), r, count=1)
-            lines[f['rl']] = r
-            lines[f['tl']] = move.shift_line(lines[f['tl']], fx - f['x'], fy - f['y'])
+        if f is not None:
+            dom.set_frame_rect(f, (fx, fy, s['w'], s['h']))
         for n, (px, py) in s['pos'].items():
             moves[n] = (fx + px, fy + py)
-        report.append('satellite drawn again at (%d, %d), %dx%d: %s (%d boxes)' % (fx, fy, s['w'], s['h'], f['name'] if f else '(boxes in no frame)', len(s['pos'])))
-    if leg and col_right > rx + leg[4]:                        # the legend's right edge on the right column's (check_diag.py: top right)
-        a, z = leg[0], leg[1]
-        lines[a:z] = [move.shift_line(ln, col_right - rx - leg[4], 0) for ln in lines[a:z]]
-        rx = col_right - leg[4]
-    text = '\n'.join(lines)
+        report.append('satellite drawn again at (%d, %d), %dx%d: %s (%d boxes)' % (fx, fy, s['w'], s['h'], dom.frame_name(f) if f is not None
+                                                                                    else '(boxes in no frame)', len(s['pos'])))
+    if leg and col_right > rx + leg[2]:                        # the legend's right edge on the right column's (check_diag.py: top right)
+        dom.shift(doc.legend_g, col_right - rx - leg[2], 0)
+        rx = col_right - leg[2]
     # 3. every arrow with an end on a satellite box is routed again in the new picture (move.py: the most important first), then
     #    one improve pass over them (reroute.py: a cheaper path, a jog under 30px counts against a path)
-    text, routed, failed, _ = move.move(text, moves)
+    routed, failed, _ = move.move(doc, moves)
     import reroute
-    text, _, _ = hops.add_hops(text, marks=False)
-    text, better, _ = reroute.reroute(text, [(a, b) for a, b, _, _ in routed], improve=True)
+    hops.add_hops(doc, marks=False)
+    better, _ = reroute.reroute(doc, [(a, b) for a, b, _, _ in routed], improve=True)
     if better:
         report.append('%d of them improved by a second pass' % len(better))
-    text, _, _ = hops.add_hops(text)
-    text, _, bad = model.relabel(text, hop_pad=20)
+    hops.add_hops(doc)
+    _, bad = model.relabel(doc, hop_pad=20)
     report.append('%d arrows routed again, %d with no path (left out, in nopath)' % (len(routed), len(failed)))
     for a, b, why in failed:
         report.append('NO PATH #%d -> #%d: %s' % (a, b, why))
     for x, y, why in bad:
         report.append('label near (%d,%d): %s' % (x, y, why))
-    lines, box, _, frames = collapse.parse(text)
-    right = [b['x'] + b['w'] for b in box.values()] + [f['x'] + f['w'] for f in frames] + ([rx + leg[4]] if leg else [])
-    bottom = [b['y'] + b['h'] for b in box.values()] + [f['y'] + f['h'] for f in frames] + ([ay0 + leg[5]] if leg else [])
-    for ln in lines:
-        if svgmeta.is_arrow(ln):
-            p = model.arrow_points(ln)
-            right += [x for x, _ in p]
-            bottom += [y for _, y in p]
+    box = doc.box_rects()
+    frames = [dom.frame_rect(f) for f in doc.frames()]
+    right = [b[0] + b[2] for b in box.values()] + [f[0] + f[2] for f in frames] + ([rx + leg[2]] if leg else [])
+    bottom = [b[1] + b[3] for b in box.values()] + [f[1] + f[3] for f in frames] + ([ay0 + leg[3]] if leg else [])
+    for p in doc.arrows():
+        pts = dom.points(p)
+        right += [x for x, _ in pts]
+        bottom += [y for _, y in pts]
     W, H = int(max(right) + 60), int(max(bottom) + 60)
     report.append('canvas %dx%d' % (W, H))
-    return refresh_scripts.refresh(_canvas(text, W, H)), report
+    doc.set_size(W, H)
+    refresh_scripts.refresh(doc)
+    return report
 
 
 def main():
@@ -296,13 +265,12 @@ def main():
         and not argv[argv.index('--compact') + 1].startswith('--') else None
     pos = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] not in ('--keep', '--title', '--compact', '--tab-title'))]
     src, out = pos[0], pos[1]
-    text = open(src, encoding='utf-8').read()
+    doc = dom.load(src)
     tab = argv[argv.index('--tab-title') + 1] if '--tab-title' in argv else None
-    res, report = extract(text, keep, title, '--no-legend' in argv, tab)
+    report = extract(doc, keep, title, '--no-legend' in argv, tab)
     if '--compact' in argv:
-        res, more = compact(res, anchor)
-        report += more
-    open(out, 'w', encoding='utf-8').write(res)
+        report += compact(doc, anchor)
+    doc.write(out)
     for r in report:
         print(r)
     print('next: check_diag.py %s' % out)
