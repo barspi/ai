@@ -13,7 +13,8 @@ results for one search; when it counts more, a new search starts after the last 
 Full reads (CHUNK items a query, CHUNK_WORKERS at a time): the record (refresh_meta.FIELDS, every cut connection read to its end:
 refresh_meta.complete) and the text (body, last COMMENTS comments) of the items that need them: boxes that changed, have no
 record or an old form, --add items, and new items that name a box or are named by one (the discover candidates).
-A number GitHub does not have comes back as {'missing': True}; it never stops the run (refresh_meta.gql). Every value goes into a
+A box kept in an older record form (or every box, full=True) is read again but not counted as changed: only `touched` (updatedAt
+moved) has its relations looked at again. A number GitHub does not have comes back as {'missing': True}; it never stops the run (refresh_meta.gql). Every value goes into a
 query as a GraphQL variable, never as text.
 """
 import concurrent.futures, os, re, sys, tempfile
@@ -126,21 +127,23 @@ def gather(repo, svg_text, adds, run_start, full=False):
     head = refresh_meta.head_of(head_data, run_start)
     found = _search(owner, name, since)
     missing = [n for n in ask if stamps.get(n) is None]
-    current = lambda n: (kept.get(n) or {}).get('updatedAt') == stamps[n] and (kept.get(n) or {}).get('v') == refresh_meta.RECORD_V
-    touched = [n for n in boxes if n not in missing and (full or not current(n))]
-    records = {n: kept[n] for n in boxes if n not in touched and n not in missing}
+    # touched: changed on GitHub (or never read); its relations are looked at again. stale: kept in an older record form, or --full:
+    # read again for its fields only, never treated as changed
+    touched = [n for n in boxes if n not in missing and (kept.get(n) or {}).get('updatedAt') != stamps[n]]
+    stale = [n for n in boxes if n not in missing and n not in touched and (full or (kept.get(n) or {}).get('v') != refresh_meta.RECORD_V)]
+    records = {n: kept[n] for n in boxes if n not in touched and n not in stale and n not in missing}
     records.update({n: {'missing': True} for n in missing})
     # the discover candidates: new, closed or merged since `since`, not boxes, and linked to a box by a #N either way
-    disc = refresh_meta.discover_lines(svg_text, {**records, **{n: {} for n in touched}}, since, meta, found)
+    disc = refresh_meta.discover_lines(svg_text, {**records, **{n: {} for n in touched + stale}}, since, meta, found)
     linked = [int(m.group(1)) for m in (re.match(r'#(\d+) ', ln) for ln in disc) if m]
-    need = sorted(set(touched) | {n for n in adds if n not in boxes and n not in missing} | set(linked))
+    need = sorted(set(touched) | set(stale) | {n for n in adds if n not in boxes and n not in missing} | set(linked))
     texts = {}
     for n, (rec, tx) in read_full(owner, name, need).items():
         records[n] = rec
         texts[n] = tx
     return {'repo': repo, 'run_start': run_start, 'since': since, 'head': head,
             'records': {str(n): v for n, v in records.items()}, 'texts': {str(n): v for n, v in texts.items()},
-            'touched': touched, 'missing': missing, 'candidates': linked, 'search': found, 'discover': disc,
+            'touched': touched, 'stale': stale, 'missing': missing, 'candidates': linked, 'search': found, 'discover': disc,
             'gh': [list(c) for c in refresh_meta.GH_CALLS], 'gh_errors': [list(e) for e in refresh_meta.GH_ERRORS]}
 
 
