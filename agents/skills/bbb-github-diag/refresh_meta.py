@@ -48,7 +48,7 @@ FIELDS = """
 PAGED = {'Issue': {'assignees': 'login', 'labels': 'name', 'subIssues': 'number', 'blockedBy': 'number', 'blocking': 'number',
                    'closedByPullRequestsReferences': 'number'},
          'PullRequest': {'labels': 'name', 'closingIssuesReferences': 'number', 'commits': 'commit{authors(first:5){nodes{name user{login}}}}'}}
-RECORD_V = 3               # the form of a record (record_of); a box that keeps an older one is read again (evidence.py)
+RECORD_V = 2               # the form of a record (record_of); a box that keeps an older one is read again (evidence.py)
 
 
 def complete(owner, name, n, d):
@@ -226,8 +226,7 @@ def record_of(d):
         'authors': authors,
         'createdAt': local_day(d.get('createdAt')),
         'closedAt': local_day(d.get('closedAt')), 'mergedAt': local_day(d.get('mergedAt')) if pr else '',
-        'stateAt': (d.get('mergedAt') if pr and d['merged'] else d.get('closedAt') if d['state'] == 'CLOSED' else None) or '',
-    }                                              # stateAt: when it was closed or merged, to the second (UTC): the `new` pill rule
+    }
     if not pr and d['state'] == 'CLOSED':          # why it was closed: GitHub's reason and what closed it (rules.close_verdict)
         ev = ((d.get('timelineItems') or {}).get('nodes') or [{}])[-1] or {}
         c = ev.get('closer') or {}

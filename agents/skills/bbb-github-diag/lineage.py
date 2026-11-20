@@ -3,11 +3,7 @@
 at once, does every step on the diagram in memory, writes the new file once, checks it, and prints one report with the time of each
 step.
 
-usage: lineage.py OLD.svg NEW.svg [--add N[,N...]] [--answers FILE] [--keep-new] [--refresh] [--full] [--new-hours H]
-                  [--repo OWNER/NAME]
-
-The red `new` pill marks the boxes this revision adds and the boxes whose state changed (closed, merged, reopened, ready) in the H
-hours before the run (default 24; new_revision.state_changed).
+usage: lineage.py OLD.svg NEW.svg [--add N[,N...]] [--answers FILE] [--keep-new] [--refresh] [--full] [--repo OWNER/NAME]
 
 1. evidence (evidence.py): the updatedAt of every box and --add item plus the items updated since the last run, then the full records
    and texts of only what changed or is new (chunks in parallel). Kept in TMP/NEW.evidence.json with a key (the old file's sha256,
@@ -34,7 +30,7 @@ hours before the run (default 24; new_revision.state_changed).
 Exit 0 when nothing needs a judgment and the checker has no FAIL; 3 with open judgments (no diagram written); 1 with FAILs; 2 on an
 error.
 """
-import argparse, calendar, contextlib, hashlib, io, json, os, re, sys, tempfile, time, traceback
+import argparse, contextlib, hashlib, io, json, os, re, sys, tempfile, time, traceback
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -309,20 +305,12 @@ def main(o, state):
                 none, printed = quiet(model.finish, doc, pairs)
                 problems += [model.no_label(x) for x in none]
 
-    with step('records, metadata block, `new` pills, grey blocked-by arrows'):
-        since = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(calendar.timegm(time.strptime(ev['run_start'], '%Y-%m-%dT%H:%M:%SZ'))
-                                                                 - o.new_hours * 3600))
-        changed = [n for n in boxes if n in old0 and new_revision.state_changed(old0[n], live.get(n), since)]
-        marked = new_revision.mark_new(doc, changed)
-        if marked:
-            done.append('`new` pill on %d boxes whose state changed since %s (%d h before the run): %s'
-                        % (len(marked), since, o.new_hours, ' '.join('#%d' % n for n in marked)))
+    with step('records, metadata block, grey blocked-by arrows'):
         for n in sorted(doc.boxes()):
             if n in live and not live[n].get('missing'):
                 svgmeta.set_box(doc, n, github=live[n])
         meta = svgmeta.read(doc)
         if meta is not None:
-            meta['newSince'] = since
             meta['lastRun'] = ev['run_start']
             if ev.get('head'):
                 meta['asOf'] = ev['head']
@@ -435,7 +423,6 @@ if __name__ == '__main__':
     ap.add_argument('old'); ap.add_argument('new')
     ap.add_argument('--add', default=''); ap.add_argument('--answers'); ap.add_argument('--keep-new', action='store_true')
     ap.add_argument('--refresh', action='store_true'); ap.add_argument('--repo')
-    ap.add_argument('--new-hours', type=float, default=24, help='a box whose state changed this many hours before the run gets the new pill')
     ap.add_argument('--full', action='store_true', help='read every box from GitHub again (the evidence otherwise skips unchanged ones)')
     opts = ap.parse_args()
     st = {'code': 2, 'done': [], 'problems': [], 'log_ref': [], 'log_rev': []}
