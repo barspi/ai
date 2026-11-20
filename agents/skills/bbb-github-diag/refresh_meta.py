@@ -28,21 +28,45 @@ sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycach
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import box_header, svgmeta
 
+PAGE = 'pageInfo{hasNextPage endCursor}'
 FIELDS = """
   __typename
   ... on Issue { title state stateReason createdAt closedAt updatedAt author{login} comments{totalCount}
-                 assignees(first:10){nodes{login}} labels(first:20){nodes{name}}
-                 parent{number} subIssues(first:50){nodes{number}} blockedBy(first:20){nodes{number}}
-                 blocking(first:20){nodes{number}} closedByPullRequestsReferences(first:10){nodes{number}}
+                 assignees(first:100){%(p)s nodes{login}} labels(first:100){%(p)s nodes{name}}
+                 parent{number} subIssues(first:100){%(p)s nodes{number}} blockedBy(first:100){%(p)s nodes{number}}
+                 blocking(first:100){%(p)s nodes{number}} closedByPullRequestsReferences(first:100){%(p)s nodes{number}}
                  timelineItems(itemTypes:[CLOSED_EVENT], last:1){nodes{... on ClosedEvent{closer{__typename
                    ... on PullRequest{number merged} ... on Commit{abbreviatedOid}}}}}
                  dup:timelineItems(itemTypes:[MARKED_AS_DUPLICATE_EVENT], last:1){nodes{... on MarkedAsDuplicateEvent{
                    canonical{... on Issue{number} ... on PullRequest{number}}}}} }
   ... on PullRequest { title state isDraft merged mergedAt createdAt closedAt updatedAt author{login} comments{totalCount}
-                 labels(first:20){nodes{name}}
-                 reviews{totalCount} mergeCommit{oid} mergedBy{login} closingIssuesReferences(first:20){nodes{number}}
-                 commits(first:50){nodes{commit{authors(first:5){nodes{name user{login}}}}}} }
-"""
+                 labels(first:100){%(p)s nodes{name}}
+                 reviews{totalCount} mergeCommit{oid} mergedBy{login} closingIssuesReferences(first:100){%(p)s nodes{number}}
+                 commits(first:100){%(p)s nodes{commit{authors(first:5){nodes{name user{login}}}}}} }
+""" % {'p': PAGE}
+# the connections of FIELDS that can hold more than one page, by type: what one node of each asks for (complete() reads the rest)
+PAGED = {'Issue': {'assignees': 'login', 'labels': 'name', 'subIssues': 'number', 'blockedBy': 'number', 'blocking': 'number',
+                   'closedByPullRequestsReferences': 'number'},
+         'PullRequest': {'labels': 'name', 'closingIssuesReferences': 'number', 'commits': 'commit{authors(first:5){nodes{name user{login}}}}'}}
+RECORD_V = 2               # the form of a record (record_of); a box that keeps an older one is read again (evidence.py)
+
+
+def complete(owner, name, n, d):
+    """The node d of item n with every connection that GitHub cut at a page (pageInfo.hasNextPage) read to its end, page by page.
+    Edits d in place; returns it."""
+    if not d:
+        return d
+    for conn, sub in PAGED.get(d.get('__typename'), {}).items():
+        page = (d.get(conn) or {}).get('pageInfo') or {}
+        while page.get('hasNextPage'):
+            q = ('query($o:String!,$n:String!,$c:String!){repository(owner:$o,name:$n){x:issueOrPullRequest(number:%d){... on %s{'
+                 '%s(first:100, after:$c){%s nodes{%s}}}}}}' % (n, d['__typename'], conn, PAGE, sub))
+            more = ((gql(q, 'next page of %s of #%d' % (conn, n), 1, {'o': owner, 'n': name, 'c': page['endCursor']})
+                     ['repository'].get('x') or {}).get(conn)) or {}
+            d[conn]['nodes'] += more.get('nodes') or []
+            page = more.get('pageInfo') or {}
+    return d
+
 
 def discover(repo, svg_text, live, since, meta):
     """Print items created, closed or merged since `since` that are not boxes, only when they link to a box."""
@@ -108,9 +132,9 @@ def fetch_texts(owner, name, nums):
     """ONE GraphQL call: the text of each item in nums, {n: [body, last 5 comments ...]} ({} when nums is empty)."""
     if not nums:
         return {}
-    q = 'query{repository(owner:"%s",name:"%s"){%s}}' % (owner, name, ' '.join(
-        'i%d:issueOrPullRequest(number:%d){... on Issue{body comments(last:5){nodes{body}}} ... on PullRequest{body comments(last:5){nodes{body}}}}' % (n, n) for n in nums))
-    d = gql(q, 'texts', len(nums))['repository']
+    q = 'query($o:String!,$n:String!){repository(owner:$o,name:$n){%s}}' % ' '.join(
+        'i%d:issueOrPullRequest(number:%d){... on Issue{body comments(last:5){nodes{body}}} ... on PullRequest{body comments(last:5){nodes{body}}}}' % (n, n) for n in nums)
+    d = gql(q, 'texts', len(nums), {'o': owner, 'n': name})['repository']
     return {n: [(d.get('i%d' % n) or {}).get('body') or ''] + [c.get('body') or '' for c in ((d.get('i%d' % n) or {}).get('comments') or {}).get('nodes', [])]
             for n in nums}
 
@@ -125,25 +149,48 @@ def local_day(ts):
 
 
 GH_CALLS = []              # (what, seconds, items) of every GitHub call this process made: lineage.py reports them
+GH_ERRORS = []             # (what, error type, path) of the per-item errors GitHub returned beside its data (NOT_FOUND ...)
 GH_TIMEOUT = 120           # s: one GitHub call that takes longer is stopped (a hung call once held a run for 44 min)
-GH_RETRIES = 2             # a call that fails (HTTP 502/504, a timeout) is tried this many more times
+GH_RETRIES = 3             # a call that failed for a reason that passes (timeout, HTTP 5xx, rate limit) is tried this many more times
+GH_BACKOFF = 2.0           # s before the first retry; doubled each time
+PASSING = re.compile(r'timed? ?out|no answer|HTTP 5\d\d|\b50[234]\b|rate limit|abuse|something went wrong|connection reset|EOF', re.I)
 
 
-def gql(q, what='graphql', items=0):
-    """One GitHub GraphQL call through gh: the `data` of the answer. A call that fails or passes GH_TIMEOUT is retried GH_RETRIES
-    times; then the process stops. Each call is timed into GH_CALLS."""
+def gql(q, what='graphql', items=0, variables=None):
+    """One GitHub GraphQL call through gh: the `data` of the answer. variables {name: string} go as GraphQL variables (-f), never
+    into the query text. An answer with data and per-item errors (a number that does not exist: NOT_FOUND) is used: those items
+    are null in the data, and the errors go to GH_ERRORS; gh exits 1 for it, which is not a failure. A call with no data is
+    retried only when the reason passes (PASSING: timeout, HTTP 5xx, rate limit), GH_RETRIES times with a growing pause; any other
+    failure stops the process with gh's message. Each call is timed into GH_CALLS."""
     import time
-    err = ''
+    err, pause = '', GH_BACKOFF
+    args = ['gh', 'api', 'graphql', '-f', 'query=' + q]
+    for k, v in (variables or {}).items():
+        args += ['-f', '%s=%s' % (k, v)]
     for attempt in range(GH_RETRIES + 1):
         t = time.perf_counter()
+        body = None
         try:
-            out = subprocess.run(['gh', 'api', 'graphql', '-f', 'query=' + q], capture_output=True, text=True, timeout=GH_TIMEOUT)
-            ok, err = out.returncode == 0, out.stderr.strip()
+            out = subprocess.run(args, capture_output=True, text=True, timeout=GH_TIMEOUT)
+            err = out.stderr.strip()
+            try:
+                body = json.loads(out.stdout) if out.stdout.strip() else None
+            except ValueError:
+                body = None
         except subprocess.TimeoutExpired:
-            ok, err = False, 'no answer in %ds' % GH_TIMEOUT
+            err = 'no answer in %ds' % GH_TIMEOUT
         GH_CALLS.append((what + ('' if not attempt else ' (try %d)' % (attempt + 1)), time.perf_counter() - t, items))
-        if ok:
-            return json.loads(out.stdout)['data']
+        if body and body.get('data') is not None:
+            for e in body.get('errors') or []:
+                GH_ERRORS.append((what, e.get('type', '?'), '/'.join(str(x) for x in e.get('path') or [])))
+            return body['data']
+        if body and body.get('errors'):
+            err = '; '.join(e.get('message', '?') for e in body['errors'])
+        if attempt < GH_RETRIES and PASSING.search(err):
+            time.sleep(pause)
+            pause *= 2
+            continue
+        break
     sys.exit('gh failed (%s): %s' % (what, err))
 
 
@@ -164,6 +211,7 @@ def record_of(d):
         'parent': (d['parent'] or {}).get('number'), 'children': nums_of('subIssues'), 'blockedBy': nums_of('blockedBy'),
         'blocking': nums_of('blocking'), 'closedBy': nums_of('closedByPullRequestsReferences')}
     rec = {
+        'v': RECORD_V,
         'rel': rel,
         'kind': 'PR' if pr else 'ISSUE', 'title': d['title'], 'updatedAt': d['updatedAt'],
         'state': 'merged' if pr and d['merged'] else 'draft' if pr and d['state'] == 'OPEN' and d['isDraft'] else d['state'].lower(),
@@ -198,10 +246,10 @@ def head_of(data, run_start):
 def fetch_records(owner, name, nums, run_start=None):
     """ONE GraphQL call: the record of each item in nums (what a box keeps in data-github) and the default branch head.
     Returns (live {n: record, or {'missing': True}}, head {sha, branch, read} or None)."""
-    q = 'query{repository(owner:"%s",name:"%s"){head:defaultBranchRef{name target{oid}} %s}}' % (
-        owner, name, ' '.join('i%d:issueOrPullRequest(number:%d){%s}' % (n, n, FIELDS) for n in nums))
-    data = gql(q, 'records', len(nums))['repository']
-    return {n: record_of(data.get('i%d' % n)) for n in nums}, head_of(data, run_start)
+    q = 'query($o:String!,$n:String!){repository(owner:$o,name:$n){head:defaultBranchRef{name target{oid}} %s}}' % (
+        ' '.join('i%d:issueOrPullRequest(number:%d){%s}' % (n, n, FIELDS) for n in nums))
+    data = gql(q, 'records', len(nums), {'o': owner, 'n': name})['repository']
+    return {n: record_of(complete(owner, name, n, data.get('i%d' % n))) for n in nums}, head_of(data, run_start)
 
 
 def enrich(live, texts, decided, nums):
