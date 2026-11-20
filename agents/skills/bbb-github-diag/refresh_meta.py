@@ -179,11 +179,14 @@ def gql(q, what='graphql', items=0, variables=None):
         except subprocess.TimeoutExpired:
             err = 'no answer in %ds' % GH_TIMEOUT
         GH_CALLS.append((what + ('' if not attempt else ' (try %d)' % (attempt + 1)), time.perf_counter() - t, items))
-        if body and body.get('data') is not None:
-            for e in body.get('errors') or []:
+        other = [e for e in (body or {}).get('errors') or [] if e.get('type') != 'NOT_FOUND']
+        if body and body.get('data') is not None and not other:
+            for e in body.get('errors') or []:             # NOT_FOUND only: a number GitHub does not have is "missing"
                 GH_ERRORS.append((what, e.get('type', '?'), '/'.join(str(x) for x in e.get('path') or [])))
             return body['data']
-        if body and body.get('errors'):
+        if other:                                          # any other error (forbidden, rate limit, timeout of a part): never "missing"
+            err = '; '.join('%s %s' % (e.get('type', '?'), e.get('message', '?')) for e in other)
+        elif body and body.get('errors'):
             err = '; '.join(e.get('message', '?') for e in body['errors'])
         if attempt < GH_RETRIES and PASSING.search(err):
             time.sleep(pause)

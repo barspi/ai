@@ -378,10 +378,10 @@ def add(doc, spec, records=None, src='the diagram'):
                     sc, _ = model.read(doc)
                     at_bottom = True
             if spot is not None and near in sc.boxes and (strong or at_bottom) and not next_to(spot, draw.BOX_W, h, sc.boxes[near]):
-                problems.append('#%s landed at (%s, %s), not next to #%s: decide a place yourself ("x", "y" in the spec), or move boxes'
+                problems.append('#%s landed at (%s, %s), not next to #%s: its frame has no room there (move.py can move boxes on request)'
                                 % (b['num'], draw.fmt(spot[0]), draw.fmt(spot[1]), near))
             if spot is None:
-                problems.append('NO FREE SPACE for #%s: decide a place yourself ("x", "y" in the spec)' % b['num'])
+                problems.append('NO FREE SPACE for #%s: not drawn (its frame and the page have no free spot for it)' % b['num'])
                 continue
             x, y = spot
         b = dict(b, frame=fname, github=records.get(str(b['num'])) or b.get('github'))

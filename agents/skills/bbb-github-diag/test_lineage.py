@@ -144,9 +144,90 @@ def test_judgments():
             check('answers: %r stops the run' % bad, True)
 
 
+FLAT = """<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="900" height="600" viewBox="0 0 900 600">
+<metadata id="diagram">{"format": 1, "repo": "o/r"}</metadata>
+<rect x="0" y="0" width="900" height="600" fill="#ebe5d7"/>
+<rect x="20" y="40" width="500" height="300" rx="18" fill="#ffffff" stroke-dasharray="2 6"/>
+<rect x="30" y="200" width="10" height="10" fill="#000000"/>
+<text class="ftl" x="36" y="64">a frame</text>
+<path d="M300,100 L400,100" fill="none" marker-end="url(#h-led)" data-from="1" data-to="2" data-kind="led to"/>
+<g id="n1">
+<rect x="40" y="70" width="260" height="62" rx="10"/>
+</g>
+<g id="n2">
+<rect x="400" y="70" width="100" height="62" rx="10"/>
+</g>
+<rect x="325.5" y="91" width="49.1" height="18.0" rx="4" fill="#fffdf7"/>
+<text class="lbl" x="350" y="104">led to</text>
+<!--legend-->
+<rect x="600" y="40" width="250" height="100" rx="14" fill="#fbfaf6"/>
+<path d="M620,80 L660,80" fill="none" marker-end="url(#h-led)"/>
+<text class="lgb" x="670" y="84">led to</text>
+<!--/legend-->
+</svg>"""
+
+
+def test_written_file():
+    import tempfile as tf
+    doc, _ = small_chart()
+    js = 'var b = ["◀", "▶", "✕", "·"]; if (a[b[0]]>0 && 1<2) {}'
+    doc.root.find(dom.T('script')).text = js
+    path = os.path.join(tf.gettempdir(), 'test_lineage_written.svg')
+    doc.write(path)
+    again = dom.load(path)
+    check('dom: a script with non-ASCII characters and "]]>" reads back the same from the written file',
+          again.root.find(dom.T('script')).text == js)
+    p = dom.E('path', {'d': 'M0,0 L10,0 A7 7 0 0 1 24,0 L50,0', 'marker-end': 'url(#x)'})
+    dom.shift(p, 5, 3)
+    check('dom: shift moves a path with its jump arcs', p.get('d') == 'M5,3 L15,3 A7 7 0 0 1 29,3 L55,3', p.get('d'))
+    try:
+        model.take_out(doc, [dom.E('path', {'d': 'M0,0 L1,0', 'data-from': '1', 'data-to': '2', 'data-kind': 'led to'})])
+        check('model: take_out refuses an arrow of another document', False)
+    except ValueError:
+        check('model: take_out refuses an arrow of another document', True)
+
+
+def test_migration():
+    doc = dom.Doc.parse(FLAT)
+    m = doc.migrated
+    check('migration: frame with a gap before its title, one arrow, one named label, the legend sample stays in the legend',
+          m == {'frames': 1, 'arrows': 1, 'labels': 1, 'boxes': 2, 'labels named': 1, 'loose': 0}
+          and len(doc.legend_g.findall(dom.T('path'))) == 1 and dom.frame_name(doc.frames()[0]) == 'a frame', m)
+    dup = draw.label('led to', 350, 100, None, None)                   # a second label on the same arrow, naming none
+    dom.shift(dup, 0, 0)
+    doc.add_label(dup)
+    _, failed = model.relabel(doc)
+    check('relabel: a second label of an arrow that has its own is removed', len(doc.labels()) == 1
+          and any('second label' in why for *_, why in failed), failed)
+
+
+def test_gql_errors():
+    import refresh_meta, subprocess
+    keep = subprocess.run
+
+    class R:
+        def __init__(self, body):
+            self.stdout, self.stderr, self.returncode = json.dumps(body), '', 1
+    try:
+        subprocess.run = lambda *a, **k: R({'data': {'repository': {'i1': None}}, 'errors': [{'type': 'NOT_FOUND', 'path': ['repository', 'i1']}]})
+        data = refresh_meta.gql('q', 'test')
+        check('gql: NOT_FOUND beside data is a missing item', data == {'repository': {'i1': None}})
+        subprocess.run = lambda *a, **k: R({'data': {'repository': {'i1': None}}, 'errors': [{'type': 'FORBIDDEN', 'message': 'no'}]})
+        try:
+            refresh_meta.gql('q', 'test')
+            check('gql: another per-item error stops the run (never "missing")', False)
+        except SystemExit:
+            check('gql: another per-item error stops the run (never "missing")', True)
+    finally:
+        subprocess.run = keep
+
+
 if __name__ == '__main__':
     test_dom()
     test_evidence()
     test_judgments()
+    test_written_file()
+    test_migration()
+    test_gql_errors()
     print('test_lineage: %s' % ('OK' if not BAD else 'FAILED: ' + '; '.join(BAD)))
     sys.exit(1 if BAD else 0)

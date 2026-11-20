@@ -113,8 +113,8 @@ def shift(el, dx, dy):
                                                                           fmt(float(m.group(3)) + dy)), tr))
         if 'points' in e.attrib:
             e.set('points', PAIR.sub(lambda m: '%s,%s' % (fmt(float(m.group(1)) + dx), fmt(float(m.group(2)) + dy)), e.get('points')))
-        if tag(e) == 'path' and e.get('marker-end'):
-            set_points(e, [(x + dx, y + dy) for x, y in points(e)])
+        if tag(e) == 'path' and e.get('d'):           # every x,y pair of the path data, its jump arcs with it (an arc's flags have no comma)
+            e.set('d', PAIR.sub(lambda m: '%s,%s' % (fmt(float(m.group(1)) + dx), fmt(float(m.group(2)) + dy)), e.get('d')))
 
 
 def shift_below(el, y0, d):
@@ -274,6 +274,7 @@ class Doc:
         """A deep copy: a change that may be thrown away (a trial inflation) is made on one."""
         d = Doc.__new__(Doc)
         d.root = copy.deepcopy(self.root)
+        d.migrated = None
         d._index()
         return d
 
@@ -283,7 +284,8 @@ class Doc:
         self._index()
 
     def text(self):
-        """The file's text: scripts stay in CDATA sections, every other non-ASCII character is a character reference."""
+        """The file's text: every non-ASCII character outside a script is a character reference; a script stays in a CDATA section
+        with its own characters (a reference there would be literal text), and a `]]>` in it is split across two sections."""
         scripts = [s for s in self.root.iter(T('script'))]
         held = []
         for i, s in enumerate(scripts):
@@ -294,9 +296,10 @@ class Doc:
         finally:
             for s, t in zip(scripts, held):
                 s.text = t
+        out = out.encode('ascii', 'xmlcharrefreplace').decode('ascii')
         for i, t in enumerate(held):
-            out = out.replace(CDATA % i, '<![CDATA[%s]]>' % t, 1)
-        return out.encode('ascii', 'xmlcharrefreplace').decode('ascii') + '\n'
+            out = out.replace(CDATA % i, '<![CDATA[%s]]>' % t.replace(']]>', ']]]]><![CDATA[>'), 1)
+        return out + '\n'
 
     def write(self, path):
         with open(path, 'w', encoding='utf-8') as f:
@@ -311,19 +314,33 @@ class Doc:
         self.legend_g = r.find(T('g') + "[@id='legend']")
 
     def _layers(self):
-        """Put an older flat file into layers (module docstring), once."""
+        """Put an older flat file into layers (module docstring), once. self.migrated says what was moved (None: already layered)."""
         self._index()
+        self.migrated = None
         if self.arrows_g is not None:
             return
         r = self.root
         kids = list(r)
-        pos = lambda el: list(r).index(el)
-        # frames: a rect with rx 18 and the text.ftl after it
-        frames = []
+        # the legend first: the elements between <!--legend--> and <!--/legend--> (its sample lines are not arrows)
+        a = next((i for i, el in enumerate(kids) if not isinstance(el.tag, str) and (el.text or '').strip() == 'legend'), None)
+        z = next((i for i, el in enumerate(kids) if not isinstance(el.tag, str) and (el.text or '').strip() == '/legend'), None)
+        if a is not None and z is not None and a < z:
+            leg = E('g', {'id': 'legend'}, text='\n')
+            for el in kids[a + 1:z]:
+                r.remove(el)
+                leg.append(el)
+            r.remove(kids[a])
+            r.remove(kids[z])
+            r.insert(a, leg)
+            kids = list(r)
+        # frames: a dotted rect (rx 18) and its title, the next text.ftl after it that no frame has taken
+        frames, used = [], set()
         for i, el in enumerate(kids):
-            if tag(el) == 'rect' and el.get('rx') == '18' and i + 1 < len(kids) and tag(kids[i + 1]) == 'text' \
-                    and kids[i + 1].get('class') == 'ftl':
-                frames.append((el, kids[i + 1]))
+            if tag(el) == 'rect' and el.get('rx') == '18':
+                t = next((k for k in kids[i + 1:] if tag(k) == 'text' and k.get('class') == 'ftl' and id(k) not in used), None)
+                if t is not None:
+                    used.add(id(t))
+                    frames.append((el, t))
         paths = [el for el in kids if tag(el) == 'path' and el.get('marker-end')]
         labels = []
         for i, el in enumerate(kids):
@@ -335,7 +352,7 @@ class Doc:
                     labels.append(kids[i:k])
         first_box = next((el for el in kids if tag(el) == 'g' and BOX_ID.match(el.get('id') or '')), None)
         anchor = frames[0][0] if frames else (paths[0] if paths else first_box)
-        at = pos(anchor) if anchor is not None else len(kids)
+        at = list(r).index(anchor) if anchor is not None else len(kids)
         fg, ag, lg = E('g', {'id': 'frames'}, text='\n'), E('g', {'id': 'arrows'}, text='\n'), E('g', {'id': 'labels'}, text='\n')
         for rect, title in frames:
             r.remove(rect)
@@ -349,29 +366,22 @@ class Doc:
             for el in parts:
                 r.remove(el)
             lg.append(group({'class': 'label'}, parts))
+        at = min(at, len(r))
         r.insert(at, fg)
         r.insert(at + 1, ag)
         boxes = [el for el in r if tag(el) == 'g' and BOX_ID.match(el.get('id') or '')]
         for b in boxes:                                   # the boxes together, right after the arrows
             r.remove(b)
-        k = pos(ag) + 1
+        k = list(r).index(ag) + 1
         for j, b in enumerate(boxes):
             r.insert(k + j, b)
         r.insert(k + len(boxes), lg)
-        # the legend: the elements between <!--legend--> and <!--/legend-->
-        kids = list(r)
-        a = next((i for i, el in enumerate(kids) if not isinstance(el.tag, str) and (el.text or '').strip() == 'legend'), None)
-        z = next((i for i, el in enumerate(kids) if not isinstance(el.tag, str) and (el.text or '').strip() == '/legend'), None)
-        if a is not None and z is not None:
-            leg = E('g', {'id': 'legend'}, text='\n')
-            for el in kids[a + 1:z]:
-                r.remove(el)
-                leg.append(el)
-            r.remove(kids[a])
-            r.remove(kids[z])
-            r.insert(a, leg)
         self._index()
         self._attach_labels()
+        loose = [el for el in r if tag(el) == 'rect' and el.get('rx') in ('18', '4')] + \
+                [el for el in r if tag(el) == 'text' and el.get('class') in ('ftl', 'lbl')]
+        self.migrated = {'frames': len(frames), 'arrows': len(paths), 'labels': len(labels), 'boxes': len(boxes),
+                         'labels named': sum(1 for lab in self.labels() if lab.get('data-arrow')), 'loose': len(loose)}
 
     def _attach_labels(self):
         """Name the arrow of every label that has none: an arrow of its word with a stretch through the label's centre (the one

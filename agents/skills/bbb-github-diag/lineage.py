@@ -3,7 +3,7 @@
 at once, does every step on the diagram in memory, writes the new file once, checks it, and prints one report with the time of each
 step.
 
-usage: lineage.py OLD.svg NEW.svg [--add N[,N...]] [--answers FILE] [--keep-new] [--refresh] [--repo OWNER/NAME]
+usage: lineage.py OLD.svg NEW.svg [--add N[,N...]] [--answers FILE] [--keep-new] [--refresh] [--full] [--repo OWNER/NAME]
 
 1. evidence (evidence.py): the updatedAt of every box and --add item plus the items updated since the last run, then the full records
    and texts of only what changed or is new (chunks in parallel). Kept in TMP/NEW.evidence.json with a key (the old file's sha256,
@@ -65,7 +65,8 @@ def quiet(fn, *a, **k):
     return res, [ln.replace('PROBLEM:', 'PROBLEM', 1) for ln in buf.getvalue().splitlines()]
 
 
-LAYOUT = re.compile(r'^label near|needs \d+px more room|has no label: no place')   # about room, not a judgment: a PROBLEM
+LAYOUT = re.compile(r'^label near|needs \d+px more room|has no label|no room for the full label|crazier|inflated|landed at|'
+                    r'NO PATH|NOT DRAWN|NO FREE SPACE|^WARN')      # room and routing, not a judgment: reported as a PROBLEM
 
 
 def qid(kind, subject):
@@ -106,7 +107,7 @@ def naming(n, texts, doc, boxes, kinds, repo, most=4):
         for t in el.iter(dom.T('text')):
             v = dom.visible(t)
             if re.search(r'#%d\b' % n, v):
-                out.append('box #%d says: %s' % (b, v[:160]))
+                out.append('box #%d says: %s%s' % (b, UNTRUSTED, v[:160]))
     return list(dict.fromkeys(out))[:most]
 
 
@@ -149,19 +150,19 @@ def evidence_key(old_path, repo, adds):
 
 def main(o, state):
     import add_nodes, evidence, new_revision, refresh_meta, relate, revise, rules, svg_state
+    model.REPORT_CRAZIER = False                                  # only the final paths are compared with the start (below)
     run_start = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     base = os.path.join(tempfile.gettempdir(), os.path.basename(o.new))
     ev_path, q_path = base + '.evidence.json', base + '.questions.json'
     answers = json.load(open(o.answers)) if o.answers else {}
     check_answers(answers)
-    asked = json.load(open(q_path)) if o.answers and os.path.exists(q_path) else {}
-    cli_adds = [int(x.lstrip('#')) for x in re.split(r'[,\s]+', o.add) if x.strip()] or asked.get('adds', [])
-    adds = [n for n in dict.fromkeys(cli_adds + answers.get('add', [])) if n not in answers.get('skip', [])]
     if os.path.exists(o.new):
         sys.exit('%s exists: a revision is never overwritten (give a new name)' % o.new)
+    done, problems = state['done'], state['problems']             # kept in the state as they grow: a crash still reports them
 
     with step('read the old diagram (parsed once into a DOM)'):
         old = dom.load(o.old)
+        state['migrated'] = old.migrated
         doc = old.copy()                                          # the new revision; old stays as it was (the checker's pills)
     with step('new revision (pills, page scripts, header)'):
         state['log_rev'] = new_revision.make(doc, o.keep_new)
@@ -173,12 +174,18 @@ def main(o, state):
     if o.repo and meta0.get('repo') and o.repo != meta0['repo']:
         sys.exit('--repo %s, but the diagram is of %s' % (o.repo, meta0['repo']))
     owner, name = repo.split('/')
+    qkey = evidence_key(o.old, repo, [])                          # the questions belong to this old file and repository
+    asked = json.load(open(q_path)) if o.answers and os.path.exists(q_path) else {}
+    if asked and asked.get('key') != qkey:
+        sys.exit('%s holds the questions of another old file or repository: run without --answers first' % q_path)
+    cli_adds = [int(x.lstrip('#')) for x in re.split(r'[,\s]+', o.add) if x.strip()] or asked.get('adds', [])
+    adds = [n for n in dict.fromkeys(cli_adds + answers.get('add', [])) if n not in answers.get('skip', [])]
 
     with step('the start paths of the arrows (the never-crazier test compares with them)'):
         model.start_paths(doc)
     with step('GitHub evidence'):
         key = evidence_key(o.old, repo, cli_adds)
-        kept = json.load(open(ev_path)) if os.path.exists(ev_path) and not o.refresh else None
+        kept = json.load(open(ev_path)) if os.path.exists(ev_path) and not (o.refresh or o.full) else None
         age = time.time() - os.path.getmtime(ev_path) if kept else None
         if kept and kept.get('key') == key and age < EVIDENCE_MAX_AGE:
             ev = evidence.load(kept)
@@ -191,15 +198,19 @@ def main(o, state):
         else:
             why = '' if not kept else ' (the kept file is %s)' % ('of another old file, repository or --add' if kept.get('key') != key
                                                                   else 'older than %d h' % (EVIDENCE_MAX_AGE // 3600))
-            ev = evidence.load(evidence.gather(repo, doc, adds, run_start))
+            ev = evidence.load(evidence.gather(repo, doc, adds, run_start, full=o.full))
             ev['key'] = key
-            state['ev_from'] = 'GitHub' + why
+            state['ev_from'] = 'GitHub' + why + (' (--full: every box read again)' if o.full else '')
             json.dump({**ev, 'records': {str(k): v for k, v in ev['records'].items()},
                        'texts': {str(k): v for k, v in ev['texts'].items()}}, open(ev_path, 'w'))
         state['ev'] = ev
     live, texts, touched = ev['records'], ev['texts'], ev['touched']
     boxes = sorted(doc.boxes())
     adds = [n for n in adds if n not in boxes]
+    ends_ok = set(boxes) | set(adds)
+    for a in answers.get('arrows', []):
+        if a['from'] not in ends_ok or a['to'] not in ends_ok:
+            sys.exit('answers: the arrow #%d %s #%d names an item that is neither a box nor added' % (a['from'], a['kind'], a['to']))
 
     with step('rules on the texts (close verdicts, replaced by, duplicates)'):
         decided = {x['num']: x for x in (meta0.get('closed') or [])}
@@ -210,34 +221,46 @@ def main(o, state):
         (state['log_ref'], rep), printed = quiet(refresh_meta.apply_live, doc, {n: live[n] for n in boxes}, texts, touched, old0,
                                                  ev['head'], repo)
         rep += [ln[len('PROBLEM'):].strip(' :') for ln in printed if ln.startswith('PROBLEM')]
+        model.start_paths(doc, new_only=True)                     # arrows the refresh drew: their first path is their reference
 
     with step('judgments: the spec of the added items, the frames, the candidates'):
         kinds = {n: (live.get(n) or {}).get('kind') for n in boxes}
         spec, need, notes = revise.spec_for(repo, live, adds, boxes, answers, {n: texts.get(n, []) for n in adds}, kinds)
-        need = [(n, x, naming(n, texts, doc, boxes, kinds, repo)) for n, x in ((int(re.match(r'#(\d+)', x).group(1)), x) for x in need)]
+        need = [(n, UNTRUSTED + x, naming(n, texts, doc, boxes, kinds, repo))
+                for n, x in ((int(re.match(r'#(\d+)', x).group(1)), x) for x in need)]
         placed = {n: v['frame'] for n, v in svgmeta.boxes(doc).items()}
         frames_ask, names = [], {dom.frame_name(f) for f in doc.frames()}
+        given_frames = answers.get('frames', {})
         for b in spec['boxes']:
             mine = [(a['from'], a['to'], a['kind']) for a in spec['arrows'] if b['num'] in (a['from'], a['to'])]
             f, _, why = rules.frame_for(b['num'], mine, placed, meta0.get('roots', ()))
-            given = answers.get('frames', {}).get(str(b['num']))
-            if given is not None:
+            given = given_frames.get(str(b['num']))
+            if not why.startswith('ASK'):
+                if given is not None:                             # the rule decided: a frame answer would be a placement
+                    sys.exit('answers: "frames" for #%d, but the rule places it (%s); a frame is an answer only to a frame question'
+                             % (b['num'], why))
+            elif given is not None:
                 if given not in names:
                     sys.exit('answers: frame %r for #%d is not a frame of the diagram' % (given, b['num']))
                 b['frame'] = given
-            elif why.startswith('ASK'):
+            else:
                 frames_ask.append((b['num'], '#%d: %s' % (b['num'], why)))
                 b['frame'] = None
             placed[b['num']] = b.get('frame', f)
+        stray = [n for n in given_frames if int(n) not in {b['num'] for b in spec['boxes']}]
+        if stray:
+            sys.exit('answers: "frames" for %s, which this run does not add' % ', '.join('#' + n for n in stray))
         cand = [candidate_question(c, texts, doc, boxes, kinds, repo) for c in ev['discover'] if re.match(r'#\d+ ', c)]
         acked = set(meta0.get('acks') or [])
+        every = {q['id'] for q in questions(need, cand, rep, frames_ask, {}, set(), adds + boxes)}
+        unknown = [a for a in answers.get('ack', []) if a not in every | acked | {q['id'] for q in asked.get('questions', [])}]
+        if unknown:
+            sys.exit('answers: ack of question(s) this run does not ask: %s' % ', '.join(unknown))
         open_q = questions(need, cand, rep, frames_ask, answers, acked, adds + boxes)
-        asked_ids = {q['id'] for q in asked.get('questions', [])}
-        state['stale_acks'] = [a for a in answers.get('ack', []) if asked and a not in asked_ids]
     if o.answers and asked.get('written'):                        # the time between the questions and the answers
         state['llm'] = os.path.getmtime(o.answers) - asked['written']
     if open_q:
-        json.dump({'written': time.time(), 'old': o.old, 'new': o.new, 'adds': cli_adds, 'questions': open_q,
+        json.dump({'key': qkey, 'written': time.time(), 'old': o.old, 'new': o.new, 'adds': cli_adds, 'questions': open_q,
                    'answers_format': {'add': [0], 'skip': [0], 'arrows': [{'from': 0, 'to': 0, 'kind': 'follow-up'}],
                                       'frames': {'0': 'a frame title'}, 'ack': ['question id']}},
                   open(q_path, 'w'), indent=1)
@@ -245,7 +268,7 @@ def main(o, state):
         state['code'] = 3
         return
 
-    problems, done = [x for x in rep if LAYOUT.search(x)], []
+    problems += [x for x in rep if LAYOUT.search(x)]
     if spec['boxes'] or spec['arrows']:
         with step('add boxes and arrows (place, push, route, labels)'):
             records = {str(n): live[n] for n in adds if n in live}
@@ -254,11 +277,12 @@ def main(o, state):
             except SystemExit as e:
                 sys.exit('add_nodes.add stopped: %s' % e)
             problems += [ln[len('PROBLEM'):].strip(' :') for ln in printed if ln.startswith('PROBLEM')]
-            done += ['added #%d (%s), frame %s' % (b['num'], b['state'], 'by answer' if str(b['num']) in answers.get('frames', {})
+            done += ['added #%d (%s), frame %s' % (b['num'], b['state'], 'by answer' if str(b['num']) in given_frames
                                                    else 'by rule') for b in spec['boxes']]
             done += ['arrow #%d %s #%d%s' % (a['from'], a['kind'], a['to'], ' (%s)' % notes[(a['from'], a['to'], a['kind'])]
                                               if (a['from'], a['to'], a['kind']) in notes else '') for a in spec['arrows']]
             done += [ln for ln in printed if ln.startswith(('PUSH', 'frame "', 'routed again'))]
+            model.start_paths(doc, new_only=True)
         with step('relations the texts state, with the new boxes in place'):
             nums = [n for n in adds + touched if n in live]
             want, rrep = relate.missing(doc, live, nums, {n: texts[n] for n in nums if n in texts}, repo)
@@ -267,12 +291,19 @@ def main(o, state):
                                                         'arrows': [{'from': a, 'to': b, 'kind': k} for a, b, k in want]})
                 problems += [ln[len('PROBLEM'):].strip(' :') for ln in printed if ln.startswith('PROBLEM')]
                 done += ['arrow drawn: #%d %s #%d (from a text, the new box in place)' % (a, k, b) for a, b, k in want]
+                model.start_paths(doc, new_only=True)
             problems += [x for x in rrep if not x.startswith('drawn from the text: ')]
-        with step('the added boxes refreshed like the others (notes, marks, closing pull requests)'):
-            new_live = {n: live[n] for n in adds if n in live and doc.box(n) is not None}
-            (log_new, rep_new), printed = quiet(svg_state.apply, doc, new_live, repo)
+        with step('the added boxes refreshed like the others (notes, marks, closing pull requests), room made where one grew'):
+            added = {n for n in adds if doc.box(n) is not None}
+            before = doc.box_rects()
+            (log_new, rep_new), printed = quiet(svg_state.apply, doc, live, repo, added)
             done += log_new
             problems += rep_new
+            grown = {n for n, r in doc.box_rects().items() if n in before and r[3] > before[n][3] + .5}
+            if grown:
+                pairs = [k[:2] for k in (dom.key(p) for p in doc.arrows()) if k and set(k[:2]) & grown]
+                none, printed = quiet(model.finish, doc, pairs)
+                problems += [model.no_label(x) for x in none]
 
     with step('records, metadata block, grey blocked-by arrows'):
         for n in sorted(doc.boxes()):
@@ -286,6 +317,20 @@ def main(o, state):
             meta['acks'] = sorted(acked | {a for a in answers.get('ack', []) if a.startswith('refresh:')})
             svgmeta.write(doc, meta)
         state['grey'] = svg_state.grey_resolved(doc)
+    with step('no arrow lost, no slot left, no path crazier than at the start'):
+        slots = [c.text for c in doc.arrows_g if not isinstance(c.tag, str) and (c.text or '').startswith('slot:')]
+        if slots:
+            sys.exit('%d arrow slot(s) left in the document (%s): an arrow was taken out and not put back; nothing written'
+                     % (len(slots), ', '.join(slots[:5])))
+        gone = {dom.key(p) for p in old.arrows() if dom.key(p)} - {dom.key(p) for p in doc.arrows() if dom.key(p)}
+        meant = {(x['from'], x['to']) for x in (meta or {}).get('nopath', [])} | \
+            {(int(m.group(1)), int(m.group(3))) for m in (re.match(r'arrow taken out: #(\d+) (.+?) #(\d+)', ln) for ln in state['log_ref']) if m}
+        lost = sorted(k for k in gone if k[:2] not in meant)
+        if lost:
+            sys.exit('arrow(s) lost with no reason (not in nopath, not taken out on purpose): %s; nothing written'
+                     % ', '.join('#%d %s #%d' % (a, k, b) for a, b, k in lost))
+        problems += ['#%d %s #%d ends crazier than it started: overshoot %dpx, %d turns back (at the start: %dpx, %d)'
+                     % ((a, k, b) + tuple(round(v) for v in now + then)) for a, b, k, now, then in model.crazier_than_start(doc)]
     with step('write the new diagram (once)'):
         doc.write(o.new)
     state['wrote'] = True
@@ -294,7 +339,6 @@ def main(o, state):
         chk, _, _ = check_diag.check(doc, old, o.keep_new)
     state['fails'] = [ln for ln in chk if ln.startswith('FAIL ')]
     state['counts'] = {k: int(ln.split()[1]) for ln in chk for k in ('WARNS', 'FAILS') if ln.startswith(k + ' ')}
-    state['done'], state['problems'] = done, problems
     state['code'] = 1 if state['fails'] else 0
 
 
@@ -314,6 +358,13 @@ def report(o, s, path):
     if ev:
         p('evidence: %s; %d boxes changed on GitHub since %s; %d records and texts read' % (
             s.get('ev_from'), len(ev['touched']), ev['since'], len(ev['texts'])))
+    if s.get('migrated'):
+        m = s['migrated']
+        p('flat file put into layers: %d frames, %d arrows, %d labels (%d named by their arrow), %d boxes%s' % (
+            m['frames'], m['arrows'], m['labels'], m['labels named'], m['boxes'],
+            '; %d frame or label parts left loose' % m['loose'] if m['loose'] else ''))
+    if ev.get('gh_errors'):
+        p('GitHub per-item errors (%d): %s' % (len(ev['gh_errors']), '; '.join(' '.join(str(v) for v in e) for e in ev['gh_errors'][:6])))
     p('-- done')
     for x in s.get('log_rev', []) + s.get('log_ref', []) + s.get('done', []):
         p('  ' + x)
@@ -372,8 +423,9 @@ if __name__ == '__main__':
     ap.add_argument('old'); ap.add_argument('new')
     ap.add_argument('--add', default=''); ap.add_argument('--answers'); ap.add_argument('--keep-new', action='store_true')
     ap.add_argument('--refresh', action='store_true'); ap.add_argument('--repo')
+    ap.add_argument('--full', action='store_true', help='read every box from GitHub again (the evidence otherwise skips unchanged ones)')
     opts = ap.parse_args()
-    st = {'code': 2}
+    st = {'code': 2, 'done': [], 'problems': [], 'log_ref': [], 'log_rev': []}
     try:
         main(opts, st)
     except SystemExit as e:

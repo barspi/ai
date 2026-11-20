@@ -408,17 +408,18 @@ def _legend_row(doc, want):
         box.set('height', fmt(dom.num(box, 'height') + dy))
 
 
-def apply(doc, live, repo, boxes_live=None):
+def apply(doc, live, repo, only=None):
     """Two passes. The boxes as drawn (a collapsed box gets only what its compact form shows: colour, pill, assignee), then the
     pop-ups of the collapsed boxes, which are full copies that float over the picture: they get every edit and need no room.
+    live: the records of every item known (a note names another box by its record); only: the boxes to patch (None: all).
     Returns (log, report)."""
     log, report, bands = [], [], []
-    _apply(doc, live, repo, log, report, False, bands)
+    _apply(doc, live, repo, log, report, False, bands, only)
     if bands:                         # boxes whose Blocked by lines had no room: a band of free space under each, then once more
         for num, more in bands:
             make_room(doc, num, more, log, report)
-        _apply(doc, live, repo, log, report, False)
-    _apply(doc, live, repo, log, report, True)
+        _apply(doc, live, repo, log, report, False, None, only)
+    _apply(doc, live, repo, log, report, True, None, only)
     if retitle_links(doc, live, repo):
         log.append('link tooltips: titles brought up to date')
     return log, sorted(set(report))
@@ -510,12 +511,14 @@ def _restate(b, have, want, x):
         word.text = want
 
 
-def _apply(doc, live, repo, log, report, pop, bands=None):
+def _apply(doc, live, repo, log, report, pop, bands=None, only=None):
     stated = blocks_stated(doc)
     marks = (svgmeta.read(doc) or {}).get('label_marks') or []        # per chart: [{"label", "letter", "fill"}] (box_header.set_mark)
     groups = doc.pops() if pop else doc.boxes()
     room = (lambda num, dy, b: True) if pop else (lambda num, dy, b: room_below(doc, num, dy, b))   # a pop-up grows over the picture
     for num in sorted(groups):
+        if only is not None and num not in only:
+            continue
         l = live.get(num)
         if not l or l.get('missing'):
             continue

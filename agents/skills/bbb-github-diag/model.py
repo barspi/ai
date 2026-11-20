@@ -116,7 +116,10 @@ def take_out(doc, paths, sides=None, pin=(), keep=()):
     out = []
     keep = {id(p) for p in keep}
     order = {id(el): i for i, el in enumerate(doc.arrows_g)}
-    for p in sorted({id(p): p for p in paths if id(p) in order}.values(), key=lambda p: order[id(p)]):
+    foreign = [p for p in paths if id(p) not in order]
+    if foreign:                                           # an element of another document (held across a copy): a bug, never skipped
+        raise ValueError('take_out: %d arrow(s) not in this document: %s' % (len(foreign), [dom.key(p) for p in foreign]))
+    for p in sorted({id(p): p for p in paths}.values(), key=lambda p: order[id(p)]):
         at = arrow_at(p)
         if at is None:
             boxes = boxes if boxes is not None else doc.box_rects()
@@ -151,7 +154,9 @@ def _put(doc, p, el, lab):
     """The slot of p holds el (a path element) again, and lab joins the labels; with el None the slot goes."""
     i = _slot_index(doc, p.slot)
     if i is None:
-        return
+        if el is None:
+            return                                        # a slot dropped already (route_arrows drops this call's leftovers)
+        raise ValueError('the slot of #%d %s #%d is not in this document: the arrow would be lost' % (p.a, p.kind, p.b))
     doc.arrows_g.remove(doc.arrows_g[i])
     if el is not None:
         el.tail = '\n'
@@ -171,15 +176,28 @@ def drop_slot(doc, p):
 
 
 START = {}                  # (a, b, kind) -> the arrow's path when the run began (start_paths); empty: the path before each reroute
+REPORT_CRAZIER = True       # _fill prints a PROBLEM for each reroute that is crazier; lineage.py turns it off and compares final paths
 
 
-def start_paths(doc):
+def start_paths(doc, new_only=False):
     """Remember the path of every arrow as the run begins (lineage.py: one process, one run). An arrow routed again is then compared
-    with that path, not with the one the step before left, so a run of pushes cannot make it crazier step by step."""
-    START.clear()
+    with that path, not with the one the step before left, so a run of pushes cannot make it crazier step by step. new_only: add
+    only the arrows START does not have yet (lineage.py, after a step that drew new arrows: their first committed path)."""
+    if not new_only:
+        START.clear()
     for p in doc.arrows():
-        if dom.key(p):
+        if dom.key(p) and dom.key(p) not in START:
             START[dom.key(p)] = dom.points(p)
+
+
+def crazier_than_start(doc):
+    """[(a, b, kind, now (overshoot, turns back), start)] of the arrows whose final path is crazier than their path in START."""
+    out = []
+    for p in doc.arrows():
+        k = dom.key(p)
+        if k in START and route.crazier(dom.points(p), START[k]):
+            out.append(k + (route.crazy(dom.points(p)), route.crazy(START[k])))
+    return out
 
 
 def _old_path(p):
@@ -439,12 +457,11 @@ def _fill(doc, sc, p, res):
     import draw, svgmeta
     pts, lab, _ = res
     old = _old_path(p)
-    if old and route.crazier(pts, old):
+    if REPORT_CRAZIER and old and route.crazier(pts, old):
         print('PROBLEM: #%d -> #%d (%s) routed again is crazier than before: overshoot %dpx, %d turns back (before: %dpx, %d)'
               % ((p.a, p.b, p.kind) + tuple(round(v) for v in route.crazy(pts) + route.crazy(old))), file=sys.stderr)
     el = copy.deepcopy(p.el)
     dom.set_points(el, pts)
-    START.setdefault((p.a, p.b, p.kind), list(pts))      # an arrow new in this run: a later reroute is compared with its first path
     if el.get('data-from'):
         el.set('id', dom.arrow_id(p.a, p.b, p.kind))
     if p.pin:
