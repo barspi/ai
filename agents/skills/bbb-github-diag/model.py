@@ -7,7 +7,7 @@ diagram as it is, and the routing of arrows in the document.
 
 Every function here reads and changes the document through its elements (dom.py); none takes or returns the file's text.
 """
-import copy, itertools, math, os, sys, tempfile
+import contextlib, copy, itertools, math, os, sys, tempfile, time
 import xml.etree.ElementTree as ET
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -191,6 +191,18 @@ def _old_path(p):
 
 
 ROUTE_TIME = {}             # (a, b) -> [searches, seconds]: what each arrow cost the router in this process (lineage.py reports it)
+TIMES = {}                  # phase -> [calls, seconds] of the work after routing (finish, settle): lineage.py reports it
+
+
+@contextlib.contextmanager
+def timed(name):
+    t = time.perf_counter()
+    try:
+        yield
+    finally:
+        v = TIMES.setdefault(name, [0, 0.0])
+        v[0] += 1
+        v[1] += time.perf_counter() - t
 
 
 def _route_one(sc, p):
@@ -432,6 +444,7 @@ def _fill(doc, sc, p, res):
               % ((p.a, p.b, p.kind) + tuple(round(v) for v in route.crazy(pts) + route.crazy(old))), file=sys.stderr)
     el = copy.deepcopy(p.el)
     dom.set_points(el, pts)
+    START.setdefault((p.a, p.b, p.kind), list(pts))      # an arrow new in this run: a later reroute is compared with its first path
     if el.get('data-from'):
         el.set('id', dom.arrow_id(p.a, p.b, p.kind))
     if p.pin:
@@ -462,23 +475,30 @@ def finish(doc, pairs, room=True):
     again after it was drawn anew (and normal again once the blocker reopens). Labels are painted over paths by their layer
     (dom.py). Returns [Arrow] with no label."""
     import hops
-    hops.add_hops(doc)
-    relabel(doc, hop_pad=route.LABEL_SHAFT)
-    _, none = label_missing(doc, None)
+
+    def marks():
+        with timed('jump arcs and crosses (hops)'):
+            hops.add_hops(doc)
+        with timed('labels placed again (relabel)'):
+            relabel(doc, hop_pad=route.LABEL_SHAFT)
+        with timed('labels for arrows with none (label_missing)'):
+            return label_missing(doc, None)[1]
+    none = marks()
     import push                                           # push.DEPTH, not a global here: model.py may run as __main__ too
     if room and not push.DEPTH['n'] and os.environ.get('BBB_NO_PUSH') != '1':
         push.DEPTH['n'] += 1                              # finish() inside a push's own routing makes no room again
         try:
             only = None if pairs is None else {tuple(p[:2]) for p in pairs}
-            push.make_room(doc, only)
-            push.straighten(doc, only)
+            with timed('room for labels (push.make_room)'):
+                push.make_room(doc, only)
+            with timed('crazy paths made short (push.straighten)'):
+                push.straighten(doc, only)
         finally:
             push.DEPTH['n'] -= 1
-        hops.add_hops(doc)
-        relabel(doc, hop_pad=route.LABEL_SHAFT)
-        _, none = label_missing(doc, None)
+        none = marks()
     import svg_state
-    svg_state.grey_resolved(doc)
+    with timed('grey blocked-by arrows'):
+        svg_state.grey_resolved(doc)
     return none
 
 
@@ -622,6 +642,12 @@ def relabel(doc, hop_pad=0, redo=()):
                     and (not off_middle(own_pts, cx, cy) if not shift else route.place_label(others, own_pts, word, w, h, strict=False) is None):
                 continue                                    # sits well (a label beside its shaft: while the shaft is still too short)
             if own is None or word not in route.draw.EDGE:
+                dup = next((p for p in paths if kind_of(p) == word and doc.label_of(p) is not None and _on(pts_of[id(p)], cx, cy)), None)
+                if dup is not None:                         # a second label of an arrow that has its own: left from an older revision
+                    doc.labels_g.remove(lab)
+                    sc.labels.remove(tuple(rect))
+                    failed.append((round(cx), round(cy), 'WARN: a second label of #%d %s #%d (it has its own): removed' % dom.key(dup)))
+                    continue
                 failed.append((round(cx), round(cy), 'no arrow of this word to attach the label to'))
                 continue
             new, nshift = route.place_label(others, own_pts, word, w, h, shaft=route.LABEL_SHAFT) or \

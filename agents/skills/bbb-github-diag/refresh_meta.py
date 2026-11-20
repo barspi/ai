@@ -272,6 +272,7 @@ def apply_live(doc, live, texts, touched, old0, head, repo):
     (log, lines that need a human)."""
     import add_nodes, contextlib, io
     import svg_state
+    before = doc.box_rects()
     log, rep = svg_state.apply(doc, live, repo)
     import draw             # the header says which commit of which branch the facts were read against; no lines on arrow direction
     log += draw.set_header(doc, repo, (head or {}).get('sha'), (head or {}).get('branch'))
@@ -303,12 +304,17 @@ def apply_live(doc, live, texts, touched, old0, head, repo):
             said = {(int(f), int(t), k): why for (f, k, t, why) in said}
             log += ['arrow drawn: #%d %s #%d (%s)' % (a, k, b, said.get((a, b, k), 'a new link on GitHub')) for a, b, k in want]
             rep += [ln[len('PROBLEM '):] for ln in buf.getvalue().splitlines() if ln.startswith('PROBLEM')]
-    if any('taller' in ln or 'box +' in ln or 'box -' in ln for ln in log):     # a box grew: the arrows into its bottom got shorter
-        import model
-        moved, bad = model.relabel(doc, hop_pad=20)
+    grown = {n for n, r in doc.box_rects().items() if n in before and r[3] > before[n][3] + .5}
+    if grown:                       # a box grew: the arrows at its bottom got shorter; their labels are placed again, and where one
+        import model                # has no room the boxes are pushed apart for it (model.finish: push.make_room for these arrows)
+        moved, _ = model.relabel(doc, hop_pad=20)
+        pairs = [k[:2] for k in (svgmeta.arrow_of(p) for p in doc.arrows()) if k and set(k[:2]) & grown]
+        none = model.finish(doc, pairs)
+        _, bad = model.relabel(doc, hop_pad=20)               # what still has no good place, after the pushes
         if moved:
             log.append('labels placed again on arrows a taller box made shorter: %d' % moved)
         rep += ['label near (%d,%d): %s' % b for b in bad]
+        rep += [model.no_label(x) for x in none]
     return log, rep
 
 

@@ -261,6 +261,7 @@ class Doc:
 
     def __init__(self, root):
         self.root = root
+        root.tail = None                                  # nothing after </svg> but the one newline text() writes
         self._layers()
 
     # ------------------------------------------------------------------ in and out
