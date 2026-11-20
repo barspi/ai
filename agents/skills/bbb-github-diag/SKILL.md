@@ -36,6 +36,9 @@ One process: the old file is parsed once into a DOM (`dom.py`), GitHub is read o
 chunks), every step changes the document in memory, the new file is written once and checked in memory (`check_diag.check`).
 NEW must not exist: a revision is never overwritten. The run prints one report and keeps it in `$TMPDIR/NEW.report.txt`.
 
+The red `new` pill marks the boxes the revision adds and the boxes whose state changed (closed, merged, reopened, ready) in the 24
+hours before the run (`--new-hours H`); the checker verifies both. `--full` reads every box from GitHub again.
+
 Exit codes: 0 done, FAILS 0 · 1 written with FAILs · 3 judgments open, nothing written · 2 stopped on an error (the report says where).
 
 ## Judgments: one list, one answers file

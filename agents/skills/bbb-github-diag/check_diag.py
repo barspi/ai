@@ -8,8 +8,8 @@ the arrows, a box across a frame border, a path through a box, a tip or a tail o
 each other, an arrow that leaves the frame its two boxes are in, text past its limit, a label on no arrow, a metadata or content
 error. WARN is cosmetic and carries its measure: a label shaft under 20px, a label off centre, parallel lines closer than 13.5px, a
 short jog, crossing slots, a far legend. The last two lines are `WARNS n` and `FAILS n`.
-With old.svg (the frozen previous revision) the `new` pills must be on exactly the boxes added since; with --keep-new, also on the
-boxes that had one in old.svg.
+With old.svg (the frozen previous revision) the `new` pills must be on exactly the boxes added since and the boxes whose state changed
+since the metadata's newSince (new_revision.state_changed); with --keep-new, also on the boxes that had one in old.svg.
 Exit code 1 when a check fails. Reads attributes and text content of the elements (dom.py), and path geometry."""
 import os, re, sys, tempfile
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')   # keep the compiled fonts.py out of the skill folder
@@ -295,13 +295,18 @@ def check(doc, old=None, keep_new=False):
         if ob != nb:
             p('note: boxes added %s removed %s' % (sorted(nb - ob), sorted(ob - nb)))
         kept = _pill_boxes(old, old.box_rects())
+        import new_revision, svgmeta
+        since = (svgmeta.read(doc) or {}).get('newSince')
+        r0, r1 = svgmeta.boxes(old), svgmeta.boxes(doc)
+        changed = {n for n in ob & nb if since and new_revision.state_changed(r0[n]['github'], r1[n]['github'], since)}
         added = nb - ob
+        want = added | changed                # added, or its state changed in the window before the run (new_revision.state_changed)
         if keep_new:                  # the user asked to keep the old pills: the pills of the old file stay, and every added box has one
-            if not (added <= have and have <= added | kept):
-                fail(f'new pills on {sorted(have)}: expected the added boxes {sorted(added)} plus the kept ones {sorted(kept)}')
-        elif have != added:
-            fail(f'new pills on {sorted(have)}, but the boxes added since the previous revision are {sorted(added)} (a new revision drops '
-                 'the old pills; keep them only when the user asked to)')
+            if not (want <= have and have <= want | kept):
+                fail(f'new pills on {sorted(have)}: expected the added and changed boxes {sorted(want)} plus the kept ones {sorted(kept)}')
+        elif have != want:
+            fail(f'new pills on {sorted(have)}, but the boxes added since the previous revision, or whose state changed since '
+                 f'{since}, are {sorted(want)} (a new revision drops the old pills; keep them only when the user asked to)')
     cols = sorted({round(b[0]) for b in boxes.values()})
     p('column gaps %s' % [cols[i + 1] - cols[i] - 260 for i in range(len(cols) - 1)])
     cw, ch = (int(v) for v in doc.size())
