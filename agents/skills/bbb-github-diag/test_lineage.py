@@ -222,6 +222,22 @@ def test_gql_errors():
         subprocess.run = keep
 
 
+def test_one_pr_follow_up():
+    import revise
+    rec = lambda n, k, t: {'kind': k, 'state': 'open', 'title': t, 'createdAt': '2026-11-19', 'rel': {}}
+    live = {20: rec(20, 'ISSUE', 'filed from a review'), 21: rec(21, 'ISSUE', 'names two pull requests'),
+            22: rec(22, 'ISSUE', 'names an issue only')}
+    texts = {20: ['#10 asked for it; #11 delivers the events and leaves this case open.'],
+             21: ['After #11 and #12 this stays open.'], 22: ['See #10.']}
+    kinds = {10: 'ISSUE', 11: 'PR', 12: 'PR'}
+    spec, need, notes = revise.spec_for('o/r', live, [20, 21, 22], {10, 11, 12}, {}, texts, kinds)
+    check('an issue naming one pull-request box is its follow-up', {'from': 11, 'to': 20, 'kind': 'follow-up'} in spec['arrows'],
+          spec['arrows'])
+    check('the follow-up arrow is reported', any('#11' in v and 'follow-up' in v for v in notes.values()), notes)
+    check('two pull requests named: a question, naming both', any(x.startswith('#21') and '#11, #12' in x for x in need), need)
+    check('only an issue named: a question', any(x.startswith('#22') and 'names #10' in x for x in need), need)
+
+
 if __name__ == '__main__':
     test_dom()
     test_evidence()
@@ -229,5 +245,6 @@ if __name__ == '__main__':
     test_written_file()
     test_migration()
     test_gql_errors()
+    test_one_pr_follow_up()
     print('test_lineage: %s' % ('OK' if not BAD else 'FAILED: ' + '; '.join(BAD)))
     sys.exit(1 if BAD else 0)

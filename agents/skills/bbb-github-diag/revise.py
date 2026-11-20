@@ -37,9 +37,18 @@ def spec_for(repo, live, adds, boxes, answers, texts=None, kinds=None):
                     notes.setdefault((f, t, k), 'the text of #%d says: %s' % (a, s[:100]))
         rels = sorted(rels, key=lambda r: rank.get(r[2], 99))
         rels += [(a['from'], a['to'], a['kind']) for a in extra if n in (a['from'], a['to'])]
+        if not rels and rec.get('kind') == 'ISSUE':
+            pr = one_pr_named(n, texts, boxes, kinds, repo)
+            if pr:                                    # an issue filed from the review of a pull request: its follow-up
+                rels.append((pr, n, 'follow-up'))
+                notes[(pr, n, 'follow-up')] = ('#%d names one pull-request box, #%d, and no phrase rule links them: '
+                                               'drawn as its follow-up' % (n, pr))
         if not rels:
-            need.append('#%d (%s, %s): no link to a box, on GitHub or in its text. Give it an arrow in --answers ("arrows"), '
-                        'or "skip" it' % (n, rec.get('kind'), rec.get('title', '')[:80]))
+            named = sorted({b for body in (texts or {}).get(n, []) for b in _refs(body, repo) if b in boxes and b != n})
+            need.append('#%d (%s, %s): %s. Give it an arrow in --answers ("arrows"), or "skip" it'
+                        % (n, rec.get('kind'), rec.get('title', '')[:80],
+                           ('names %s, but no rule draws an arrow' % ', '.join('#%d' % b for b in named)) if named
+                           else 'no link to a box, on GitHub or in its text'))
             continue
         pr = rec['kind'] == 'PR'
         st = rec['state']
@@ -68,6 +77,20 @@ def spec_for(repo, live, adds, boxes, answers, texts=None, kinds=None):
         if a['from'] not in adds and a['to'] not in adds and frozenset((a['from'], a['to'])) not in seen:
             arrows.append({'from': a['from'], 'to': a['to'], 'kind': a['kind']})
     return {'repo': repo, 'boxes': out_boxes, 'arrows': arrows}, need, notes
+
+
+def _refs(body, repo):
+    import mentions
+    owner, name = repo.split('/')
+    return {b for s in mentions.sentences(body or '') for b in mentions.refs(s, owner, name)}
+
+
+def one_pr_named(n, texts, boxes, kinds, repo):
+    """The one pull-request box that the text of issue n names (body and last comments), when it names exactly one; else None. An issue
+    with no phrase link that names one pull request was filed from that pull request's work or review: a follow-up of it."""
+    prs = {b for body in (texts or {}).get(n, []) for b in _refs(body, repo)
+           if b in boxes and b != n and (kinds or {}).get(b) == 'PR'}
+    return prs.pop() if len(prs) == 1 else None
 
 
 if __name__ == '__main__':
