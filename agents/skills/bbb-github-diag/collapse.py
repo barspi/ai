@@ -25,189 +25,119 @@ the jump arcs are redone and every label that sits badly is placed again: nothin
 did not change are left as they are. A collapsed box gets taller when many arrows end on one side (14px apart) or when a straight arrow
 must keep its height. Run check_diag.py afterwards.
 """
-import json, os, re, sys, tempfile
+import copy, json, os, re, sys, tempfile
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fonts import load
-import hops, draw
+import dom, hops, draw
+fmt = dom.fmt
 
 HC = 62.0                # least height of a collapsed box
+CUE = '…'                # the "..." at the bottom right of a collapsed box
 STEP = 14.0               # least distance between two arrows on one side of a box (the checker wants 14)
 INNER = 232.0             # text width inside a box
 POP_CSS = ('.pop{visibility:hidden;opacity:0;pointer-events:none;filter:drop-shadow(0 6px 12px rgba(0,0,0,.35))}')
 MARK = ('/*collapse-begin*/', '/*collapse-end*/')
-NOTE = ('<!-- collapsed boxes: data-collapsed and data-keywords on the first rect of a box group; run collapse.py again after an edit. '
+NOTE = ('collapsed boxes: data-collapsed and data-keywords on the first rect of a box group; run collapse.py again after an edit. '
         'Pop-ups (g id="popN") are siblings of the boxes and come before the script element: keep boxes and pop-ups direct children of the '
-        'root, or the hover rule stops working. -->')
+        'root, or the hover rule stops working.')
 _font = load('regular', 50)
 
 
 HC_TWO = 78.0            # least height of a collapsed box whose first line needed a second line (box_header.py)
 
 
-def two_lines(grp):
+def two_lines(b):
     """Does this box group have a second `kind` text (the arrow and the name 13px lower)?"""
-    return sum(1 for l in grp if l.startswith('<text class="kind"')) > 1
+    import box_header
+    return len(box_header.kind_texts(b)) > 1
 
 
 def tw(t, size=12.5):
     return _font.getlength(t) * size / 50
 
 
-def fmt(v):
-    return ('%.1f' % v).rstrip('0').rstrip('.')
+def set_height(doc, n, h):
+    """Give the collapsed box n the height h: its rect, an umbrella's inner frame, a closed pull request's stripes and the "..." cue at
+    the bottom. Used by build.py and fit_heights.py."""
+    b = doc.box(n)
+    x, y, w, _ = dom.box_rect(b)
+    rects = [r for r in b if dom.tag(r) == 'rect']
+    rects[0].set('height', fmt(h))
+    for r in rects[1:]:
+        if r.get('rx') == '7':
+            r.set('height', fmt(h - 8))
+        elif (r.get('fill') or '').startswith('url(#stripes'):
+            r.set('height', fmt(h))
+    for t in b:
+        if dom.tag(t) == 'text' and t.text == CUE:
+            t.set('y', fmt(y + h - 10))
 
 
-def esc(t):
-    return t.replace('&', '&amp;').replace('"', '&quot;').replace('<', '&lt;')
-
-
-def shift_y_line(line, dy):
-    if not dy:
-        return line
-    line = re.sub(r'\b(y|y1|y2)="(-?[\d.]+)"', lambda m: '%s="%s"' % (m.group(1), fmt(float(m.group(2)) + dy)), line)
-    line = re.sub(r'points="([^"]*)"', lambda m: 'points="%s"' % re.sub(r'(-?[\d.]+),(-?[\d.]+)', lambda k: '%s,%s' % (k.group(1), fmt(float(k.group(2)) + dy)), m.group(1)), line)
-    line = re.sub(r'rotate\(-45 ([\d.]+) ([\d.]+)\)', lambda m: 'rotate(-45 %s %s)' % (m.group(1), fmt(float(m.group(2)) + dy)), line)
-    return line
-
-
-def shift_line(line, dx, dy):
-    """Shift every coordinate of one line of markup (not a path's d) by dx, dy."""
-    line = shift_y_line(line, dy)
-    if not dx:
-        return line
-    line = re.sub(r'\b(x|x1|x2|cx)="(-?[\d.]+)"', lambda m: '%s="%s"' % (m.group(1), fmt(float(m.group(2)) + dx)), line)
-    line = re.sub(r'points="([^"]*)"', lambda m: 'points="%s"' % re.sub(r'(-?[\d.]+),(-?[\d.]+)', lambda k: '%s,%s' % (fmt(float(k.group(1)) + dx), k.group(2)), m.group(1)), line)
-    line = re.sub(r'rotate\(-45 ([\d.-]+) ([\d.-]+)\)', lambda m: 'rotate(-45 %s %s)' % (fmt(float(m.group(1)) + dx), m.group(2)), line)
-    return line
-
-
-def set_height(lines, n, h):
-    """Give the collapsed box n the height h, in place: its rect, an umbrella's inner frame, a closed pull request's stripes and the
-    "..." cue at the bottom. Used by build.py and fit_heights.py."""
-    _, box, _, _ = parse('\n'.join(lines))
-    b = box[n]
-    a = b['a']
-    lines[a + 1] = re.sub(r'height="[\d.]+"', 'height="%s"' % fmt(h), lines[a + 1], count=1)
-    for k in range(a + 2, b['b'] + 1):
-        if lines[k].startswith('<rect') and 'rx="7"' in lines[k]:
-            lines[k] = re.sub(r'height="[\d.]+"', 'height="%s"' % fmt(h - 8), lines[k], count=1)
-        elif lines[k].startswith('<rect') and 'url(#stripes' in lines[k]:
-            lines[k] = re.sub(r'height="[\d.]+"', 'height="%s"' % fmt(h), lines[k], count=1)
-        if '&#8230;' in lines[k]:
-            lines[k] = re.sub(r' y="[\d.]+"', ' y="%s"' % fmt(b['y'] + h - 10), lines[k], count=1)
-
-
-def group_end(lines, i):
-    depth = 0
-    for j in range(i, len(lines)):
-        depth += lines[j].count('<g ') + lines[j].count('<g>') - lines[j].count('</g>')
-        if depth == 0:
-            return j
-    raise ValueError('unclosed group at line %d' % i)
-
-
-def parse(s):
-    lines = s.split('\n')
-    box, pop = {}, {}
-    for i, ln in enumerate(lines):
-        m = re.match(r'<g id="n(\d+)"(?: data-[\w-]+="[^"]*")*>$', ln)
-        if m:
-            j = group_end(lines, i)
-            r = re.match(r'<rect x="(-?[\d.]+)" y="(-?[\d.]+)" width="(\d+)(?:\.0)?" height="([\d.]+)"([^>]*)/?>', lines[i + 1])   # negative: a push past the edge, before frames.translate
-            box[int(m.group(1))] = dict(a=i, b=j, x=float(r.group(1)), y=float(r.group(2)), w=float(r.group(3)), h=float(r.group(4)),
-                                       coll='data-collapsed="1"' in lines[i + 1])
-        m = re.match(r'<g id="pop(\d+)" class="pop">$', ln)
-        if m:
-            pop[int(m.group(1))] = (i, group_end(lines, i))
-    frame = []
-    for i, ln in enumerate(lines):
-        m = re.match(r'<rect x="([\d.-]+)" y="([\d.-]+)" width="([\d.]+)" height="([\d.]+)" rx="18"[^>]*stroke-dasharray="2 6"', ln)
-        if m and i + 1 < len(lines) and lines[i + 1].startswith('<text class="ftl"'):
-            frame.append(dict(rl=i, tl=i + 1, x=float(m.group(1)), y=float(m.group(2)), w=float(m.group(3)), h=float(m.group(4)),
-                              name=re.sub(r'<[^>]+>', '', lines[i + 1]).replace('&#8212;', '—')))
-    return lines, box, pop, frame
-
-
-def expand(s, nums):
-    """Put the full box of every collapsed box in `nums` back, from its pop-up."""
-    lines, box, pop, _ = parse(s)
-    out = list(lines)
+def expand(doc, nums):
+    """Put the full box of every collapsed box in `nums` back, from its pop-up (the box keeps its own attributes)."""
+    pops = doc.pops()
     for n in nums:
-        if n not in box or not box[n]['coll']:
+        b = doc.box(n)
+        if b is None or not dom.is_collapsed(b) or n not in pops:
             continue
-        pa, pb = pop[n]
-        full = list(lines[pa:pb + 1])
-        full[0] = lines[box[n]['a']]          # the box's own tag, with its attributes (svgmeta.py)
-        b = box[n]
-        out[b['a']] = '\n'.join(full)                      # one list item, so the other line numbers stay valid
-        for k in range(b['a'] + 1, b['b'] + 1):
-            out[k] = None
-        for k in range(pa, pb + 1):
-            out[k] = None
-    return '\n'.join(l for l in out if l is not None)
+        p = pops[n]
+        b[:] = list(p)
+        b.text = p.text
+        doc.root.remove(p)
 
 
-def remove_boxes(s, nums):
+def remove_boxes(doc, nums):
     """Delete boxes (and their pop-ups). Refuses when an arrow still ends on one: remove or redraw the arrow first."""
-    lines, box, pop, _ = parse(s)
-    out = list(lines)
+    rects = doc.box_rects()
+    pops = doc.pops()
     for n in nums:
-        if n not in box:
+        if n not in rects:
             sys.exit('no box #%d' % n)
-        b = box[n]
-        for ln in lines:
-            if ln.startswith('<path d="M') and 'marker-end' in ln:
-                pts = [(float(a), float(c)) for a, c in re.findall(r'(-?[\d.]+),(-?[\d.]+)', re.sub(r'A[^L]*', '', ln.split('"')[1]))]
-                for px, py in (pts[0], pts[-1]):
-                    if b['x'] - 3 <= px <= b['x'] + b['w'] + 3 and b['y'] - 3 <= py <= b['y'] + b['h'] + 3:
-                        sys.exit('an arrow still ends on #%d: remove or redraw it first' % n)
-        for k in range(b['a'], b['b'] + 1):
-            out[k] = None
-        if n in pop:
-            for k in range(pop[n][0], pop[n][1] + 1):
-                out[k] = None
-    rule = re.compile(r'#n(%s):hover~#pop\1,#pop\1:hover\{[^}]*\}' % '|'.join(str(n) for n in nums))
-    out = [rule.sub('', l) if l is not None and '<style>' in l else l for l in out]     # their hover rules go too
-    return '\n'.join(l for l in out if l is not None)
+        x, y, w, h = rects[n]
+        for p in doc.arrows():
+            pts = dom.points(p)
+            for px, py in (pts[0], pts[-1]):
+                if x - 3 <= px <= x + w + 3 and y - 3 <= py <= y + h + 3:
+                    sys.exit('an arrow still ends on #%d: remove or redraw it first' % n)
+        doc.root.remove(doc.box(n))
+        if n in pops:
+            doc.root.remove(pops[n])
+    st = _css(doc)
+    if st is not None and st.text:                         # their hover rules go too (CSS text, not markup)
+        rule = re.compile(r'#n(%s):hover~#pop\1,#pop\1:hover\{[^}]*\}' % '|'.join(str(n) for n in nums))
+        st.text = rule.sub('', st.text)
 
 
-def process(s, sets, moves=None, shrink_frames=False, cue=True, expand_nums=(), remove=(), center_pairs=False):
+def process(doc, sets, moves=None, shrink_frames=False, cue=True, expand_nums=(), remove=(), center_pairs=False):
+    """The collapse, expand, move and remove of the module text, on the document. Returns log lines."""
     log = []
     if remove:
-        s = remove_boxes(s, remove)
+        remove_boxes(doc, remove)
         log += ['removed #%d' % n for n in remove]
-    lines0, box0, pop0, _ = parse(s)
+    box0 = {n: dict(zip('xywh', r), coll=dom.is_collapsed(b)) for n, b in doc.boxes().items() for r in [dom.box_rect(b)]}
     if expand_nums == 'all':
         expand_nums = [n for n, b in box0.items() if b['coll']]
     redo = [n for n in sets if n in box0 and box0[n]['coll']]                  # new keywords on a collapsed box: expand, then collapse again
-    s = expand(s, set(expand_nums) | set(redo))
-    lines, BOX, POP, FRAME = parse(s)
+    expand(doc, set(expand_nums) | set(redo))
+    groups = doc.boxes()
+    BOX = {n: dict(zip('xywh', dom.box_rect(b)), coll=dom.is_collapsed(b)) for n, b in groups.items()}
     for n in sets:
         if n not in BOX:
             sys.exit('no box #%d' % n)
     COLL = {n: kw for n, kw in sets.items()}
     for n, b in BOX.items():                                                    # boxes collapsed by an earlier run stay collapsed
         if b['coll'] and n not in COLL:
-            m = re.search(r'data-keywords="([^"]*)"', lines[b['a'] + 1])
-            COLL[n] = m.group(1).replace('&quot;', '"').replace('&lt;', '<').replace('&amp;', '&')
+            COLL[n] = groups[n].find(dom.T('rect')).get('data-keywords') or ''
     for n, kw in COLL.items():
         if tw(kw) > INNER:
             sys.exit('keywords of #%d are %.0fpx wide (limit %.0f): shorten them' % (n, tw(kw), INNER))
     new_coll = {n for n in COLL if not BOX[n]['coll']}
 
     PATH = []
-    for i, ln in enumerate(lines):
-        if ln.startswith('<path d="M') and 'marker-end' in ln:
-            d = ln.split('"')[1]
-            pts = [(float(a), float(b)) for a, b in re.findall(r'(-?[\d.]+),(-?[\d.]+)', re.sub(r'A[^L]*', '', d))]
-            PATH.append(dict(i=i, pts=pts, d=d, arc=' A' in d, line=ln))
-    LABEL = []
-    for i, ln in enumerate(lines):
-        lab = draw.label_at(lines, i)                    # a label of any height: one text line, or two such as "evidence, / does not close"
-        if lab:
-            x, y, w, h = lab[:4]
-            LABEL.append(dict(i=i, cx=x + w / 2, cy=y + h / 2, w=w, line=ln))
+    for el in doc.arrows():
+        d = el.get('d', '')
+        PATH.append(dict(el=el, pts=dom.points(el), d=d, arc=' A' in d))
 
     def attach(p, tol=3.0):
         """The box side the point p lies on, by the boxes as drawn BEFORE this run: a box collapsed again was expanded above, and
@@ -228,7 +158,7 @@ def process(s, sets, moves=None, shrink_frames=False, cue=True, expand_nums=(), 
         return None, None
 
     for p in PATH:
-        p['s'], p['e'] = attach(p['pts'][0]), attach(p['pts'][-1])
+        p['s'], p['e'] = (attach(p['pts'][0]), attach(p['pts'][-1])) if p['pts'] else ((None, None), (None, None))
 
     # ---- positions
     NEWY = {n: b['y'] for n, b in BOX.items()}
@@ -282,15 +212,14 @@ def process(s, sets, moves=None, shrink_frames=False, cue=True, expand_nums=(), 
         return {ends[i]: ys[i] for i in range(cnt)}, ok
 
     for n in new_coll:                      # a box collapsed by an earlier run keeps its height (fit_heights.py, move.py may have set it)
-        h = HC_TWO if two_lines(lines[BOX[n]['a']:BOX[n]['b'] + 1]) else HC
+        h = HC_TWO if two_lines(groups[n]) else HC
         while h < 600 and not all(side_slots(n, side, h)[1] for side in 'LR'):
             h += 1
         NEWH[n] = float(h)
 
     SLOT = {}
     for n in BOX:
-        changed = n in new_coll or abs(DY[n]) > .01
-        if not changed:
+        if not (n in new_coll or abs(DY[n]) > .01):
             continue
         for side in 'LR':
             SLOT.update({(n, side) + ke: v for ke, v in side_slots(n, side, NEWH[n])[0].items()})
@@ -307,11 +236,12 @@ def process(s, sets, moves=None, shrink_frames=False, cue=True, expand_nums=(), 
         return ox, NEWY[n] + NEWH[n]
 
     def rebuild(k, p):
-        pts, n = p['pts'], len(p['pts'])
+        """(dy for every point of the path data, None) when the arrow moves whole with its arcs, else (None, new corner points)."""
+        pts = p['pts']
         s_new, e_new = end_xy(p, k, 0), end_xy(p, k, 1)
         if p['arc'] and abs((s_new[1] - pts[0][1]) - (e_new[1] - pts[-1][1])) < .01:      # both ends move alike: the arcs move with it
             dy = s_new[1] - pts[0][1]
-            return re.sub(r'(-?[\d.]+),(-?[\d.]+)', lambda m: '%s,%s' % (m.group(1), fmt(float(m.group(2)) + dy)), p['d']), [(a, b + dy) for a, b in pts]
+            return dy, [(a, b + dy) for a, b in pts]
         # otherwise the arcs are dropped (pts has none) and the polyline is rebuilt like any other; the caller redoes the jump arcs.
         # Points in a straight run (where an arc was) are merged first, so a straight arrow is two points and gets an elbow below.
         import route
@@ -379,146 +309,132 @@ def process(s, sets, moves=None, shrink_frames=False, cue=True, expand_nums=(), 
         best = min(ok or cands, key=lambda c: abs(c[2][0] - oc[0] - shift[0]) + abs(c[2][1] - oc[1] - shift[1]) - 0.2 * c[1])
         return best[2], bool(ok)
 
-    # ---- label to path
-    lab_of = {}
-    for li, L in enumerate(LABEL):
-        best = None
-        for k, p in enumerate(PATH):
-            for a, b in zip(p['pts'], p['pts'][1:]):
-                if abs(a[1] - b[1]) < .01:
-                    dist = abs(L['cy'] - a[1]) if min(a[0], b[0]) - 1 <= L['cx'] <= max(a[0], b[0]) + 1 else 1e9
-                else:
-                    dist = abs(L['cx'] - a[0]) if min(a[1], b[1]) - 1 <= L['cy'] <= max(a[1], b[1]) + 1 else 1e9
-                if dist < 2 and (best is None or dist < best[0]):
-                    best = (dist, k)
-        if best:
-            lab_of.setdefault(best[1], li)
-
-    out = list(lines)
-    # ---- pop-ups already in the file (boxes collapsed by an earlier run)
-    pops = {}
-    for n, (pa, pb) in POP.items():
-        pops[n] = [shift_y_line(l, DY.get(n, 0.0)) for l in lines[pa:pb + 1]]
-        for k in range(pa, pb + 1):
-            out[k] = None
+    # ---- pop-ups already in the document (boxes collapsed by an earlier run): they move with their boxes
+    pops = doc.pops()
+    for n, p in pops.items():
+        dom.shift(p, 0, DY.get(n, 0.0))
     # ---- boxes
     for n, b in BOX.items():
-        grp = lines[b['a']:b['b'] + 1]
+        g = groups[n]
         dy = DY[n]
-        if n not in COLL:
-            if dy:
-                out[b['a']:b['b'] + 1] = [shift_y_line(l, dy) for l in grp]
+        if n not in COLL or b['coll']:                                          # not collapsed now, or already collapsed: only move it
+            dom.shift(g, 0, dy)
             continue
-        if b['coll']:                                                           # already collapsed, unchanged keywords: only move it
-            if dy:
-                out[b['a']:b['b'] + 1] = [shift_y_line(l, dy) for l in grp]
-            continue
-        keep, k = [], 0
-        while k < len(grp) and 'class="ttl"' not in grp[k]:
-            keep.append(grp[k])
-            k += 1
-        rest = grp[k:]
-        pill = []
-        for q, l in enumerate(rest):
-            if l.startswith('<g transform="rotate(-45'):
-                pill = rest[q:]
-                break
+        full = copy.deepcopy(g)
+        kids = list(g)
+        first_ttl = next(i for i, e in enumerate(kids) if dom.tag(e) == 'text' and e.get('class') == 'ttl')
+        keep = kids[:first_ttl]
+        pill = [e for e in kids[first_ttl:] if dom.tag(e) == 'g' and (e.get('transform') or '').startswith('rotate(-45')]
         kw = COLL[n]
-        keep[1] = re.sub(r'height="[\d.]+"', 'height="%s"' % fmt(NEWH[n]), keep[1], count=1)
-        keep[1] = keep[1].replace('/>', ' data-collapsed="1" data-keywords="%s"/>' % esc(kw), 1)
-        keep = [re.sub(r'height="[\d.]+"', 'height="%s"' % fmt(NEWH[n] - 8), l, count=1) if 'rx="7"' in l and l.startswith('<rect') else l for l in keep]   # an umbrella's inner frame
-        full_title = re.sub(r'<[^>]+>', '', ' '.join(re.findall(r'class="ttl"[^>]*>(.*?)</text>', '\n'.join(grp))))
-        keep = [re.sub(r'height="[\d.]+"', 'height="%s"' % fmt(NEWH[n]), l, count=1) if 'url(#stripes' in l else l for l in keep]      # the red stripes of a closed pull request
-        kw_y = 64 if two_lines(grp) else 51                                      # a second kind line (a long name) pushes the keywords down
-        keep.append('<text class="ttl" x="%s" y="%s">%s</text>' % (fmt(b['x'] + 14), fmt(b['y'] + kw_y), kw.replace('&', '&amp;').replace('<', '&lt;')))
+        r0 = keep[0]
+        r0.set('height', fmt(NEWH[n]))
+        r0.set('data-collapsed', '1')
+        r0.set('data-keywords', kw)
+        for r in keep[1:]:
+            if dom.tag(r) == 'rect' and r.get('rx') == '7':                     # an umbrella's inner frame
+                r.set('height', fmt(NEWH[n] - 8))
+            elif dom.tag(r) == 'rect' and (r.get('fill') or '').startswith('url(#stripes'):   # the red stripes of a closed pull request
+                r.set('height', fmt(NEWH[n]))
+        full_title = ' '.join(dom.visible(t) for t in kids[first_ttl:] if dom.tag(t) == 'text' and t.get('class') == 'ttl')
+        kw_y = 64 if two_lines(g) else 51                                      # a second kind line (a long name) pushes the keywords down
+        new = keep + [dom.E('text', {'class': 'ttl', 'x': b['x'] + 14, 'y': b['y'] + kw_y}, kw)]
         if cue:
-            keep.append('<text class="meta" x="%s" y="%s" text-anchor="end" style="fill:#8d877e;font-size:12px">&#8230;</text>' % (fmt(b['x'] + 248), fmt(b['y'] + NEWH[n] - 10)))
-        keep.append('<title>%s</title>' % full_title)                           # a native tooltip where there is no hover (already escaped)
-        keep += pill if pill else ['</g>']
-        out[b['a']:b['b'] + 1] = [shift_y_line(l, dy) for l in keep] + [None] * (len(grp) - len(keep))
-        full = [shift_y_line(l, dy) for l in grp]
-        full[0] = '<g id="pop%d" class="pop">' % n
+            new.append(dom.E('text', {'class': 'meta', 'x': b['x'] + 248, 'y': b['y'] + NEWH[n] - 10, 'text-anchor': 'end',
+                                      'style': 'fill:#8d877e;font-size:12px'}, CUE))
+        new.append(dom.E('title', {}, full_title))                              # a native tooltip where there is no hover
+        g[:] = new + pill
+        for e in g:
+            e.tail = '\n'
+        dom.shift(g, 0, dy)
+        dom.shift(full, 0, dy)
+        full.attrib.clear()
+        full.set('id', 'pop%d' % n)
+        full.set('class', 'pop')
         pops[n] = full
     # ---- frames
     FN = {}
     if moves:
         FN.update({k: v for k, v in (moves.get('frames') or {}).items()})
+    frames = doc.frames()
     if shrink_frames:
-        for f in FRAME:
-            inside = [n for n, b in BOX.items() if f['x'] <= b['x'] and b['x'] + b['w'] <= f['x'] + f['w'] and f['y'] <= b['y'] and b['y'] + b['h'] <= f['y'] + f['h']]
-            if inside and f['name'] not in FN:
-                pad = f['y'] + f['h'] - max(BOX[n]['y'] + BOX[n]['h'] for n in inside)
-                h = max(NEWY[n] + NEWH[n] for n in inside) + pad - f['y']
-                if h < f['h'] - 1:
-                    FN[f['name']] = {'y': f['y'], 'h': h}
+        for f in frames:
+            fx, fy, fw, fh = dom.frame_rect(f)
+            inside = [n for n, b in BOX.items() if fx <= b['x'] and b['x'] + b['w'] <= fx + fw and fy <= b['y'] and b['y'] + b['h'] <= fy + fh]
+            if inside and dom.frame_name(f) not in FN:
+                pad = fy + fh - max(BOX[n]['y'] + BOX[n]['h'] for n in inside)
+                h = max(NEWY[n] + NEWH[n] for n in inside) + pad - fy
+                if h < fh - 1:
+                    FN[dom.frame_name(f)] = {'y': fy, 'h': h}
     fbottom = []
-    for f in FRAME:
-        v = FN.get(f['name'])
-        y, h = (float(v.get('y', f['y'])), float(v.get('h', f['h']))) if v else (f['y'], f['h'])
+    for f in frames:
+        fx, fy, fw, fh = dom.frame_rect(f)
+        v = FN.get(dom.frame_name(f))
+        y, h = (float(v.get('y', fy)), float(v.get('h', fh))) if v else (fy, fh)
         fbottom.append(y + h)
         if v:
-            out[f['rl']] = re.sub(r'y="[\d.]+" width="([\d.]+)" height="[\d.]+"', lambda m: 'y="%s" width="%s" height="%s"' % (fmt(y), m.group(1), fmt(h)), lines[f['rl']], count=1)
-            ty = float(re.search(r'y="([\d.]+)"', lines[f['tl']]).group(1))
-            out[f['tl']] = re.sub(r'y="[\d.]+"', 'y="%s"' % fmt(y + ty - f['y']), lines[f['tl']], count=1)
+            dom.set_frame_rect(f, (fx, y, fw, h))
     # ---- arrows and labels: only those that end on a box that changed
     for k, p in enumerate(PATH):
         if p['s'][0] is None or p['e'][0] is None:
             continue
         if not any(n in new_coll or abs(DY[n]) > .01 for n in (p['s'][0], p['e'][0])):
             continue
-        d, newpts = rebuild(k, p)
-        if d is None:
-            d = 'M' + ' L'.join('%s,%s' % (fmt(a), fmt(b)) for a, b in newpts)
-        out[p['i']] = p['line'].replace('d="%s"' % p['d'], 'd="%s"' % d)
-        li = lab_of.get(k)
-        if li is None:
+        dy, newpts = rebuild(k, p)
+        if dy is not None:                                     # every point of the path data, the arcs with it
+            p['el'].set('d', dom.PAIR.sub(lambda m: '%s,%s' % (m.group(1), fmt(float(m.group(2)) + dy)), p['d']))
+        else:
+            dom.set_points(p['el'], newpts)
+        lab = doc.label_of(p['el'])
+        if lab is None:
             continue
-        L = LABEL[li]
-        d0 = abs(L['cy'] - p['pts'][0][1]) + abs(L['cx'] - p['pts'][0][0])
-        d1 = abs(L['cy'] - p['pts'][-1][1]) + abs(L['cx'] - p['pts'][-1][0])
+        cx, cy = dom.label_centre(lab)
+        lw = dom.label_rect(lab)[2]
+        d0 = abs(cy - p['pts'][0][1]) + abs(cx - p['pts'][0][0])
+        d1 = abs(cy - p['pts'][-1][1]) + abs(cx - p['pts'][-1][0])
         sh = (0.0, (newpts[0][1] - p['pts'][0][1]) if d0 <= d1 else (newpts[-1][1] - p['pts'][-1][1]))
-        c, ok = place_label(newpts, p['pts'], (L['cx'], L['cy']), L['w'], sh)
+        c, ok = place_label(newpts, p['pts'], (cx, cy), lw, sh)
         if not ok:
             log.append('NOTE no straight stretch long enough for a label near (%d,%d): move a box or redraw that arrow' % c)
-        draw.move_label(out, L['i'], c[0], c[1])         # the rectangle and all its text lines move together
-
-    res = '\n'.join(l for l in out if l is not None)
+        dom.move_label(lab, c[0], c[1])
     # ---- canvas
     if moves or shrink_frames:
         bottom = max(fbottom + [NEWY[n] + NEWH[n] for n in BOX])
-        m = re.search(r'<svg[^>]*width="(\d+)" height="(\d+)" viewBox="0 0 (\d+) (\d+)"', res)
-        H = int(bottom + 80)
-        if m and H != int(m.group(2)):
-            res = res.replace('height="%s" viewBox="0 0 %s %s"' % (m.group(2), m.group(3), m.group(4)), 'height="%d" viewBox="0 0 %s %d"' % (H, m.group(3), H), 1)
-            res = re.sub(r'(<rect x="0" y="0" width="[\d.]+" height=")%s(" fill="#[0-9a-f]{6}"/>)' % m.group(2), lambda q: q.group(1) + str(H) + q.group(2), res, count=1)
+        doc.set_size(None, int(bottom + 80))
     # ---- CSS (rewritten every run) and the pop-up layer (before the <script>: the find box moves every node that exists when it runs)
-    res = re.sub(re.escape(MARK[0]) + '.*?' + re.escape(MARK[1]), '', res, flags=re.S)
-    res = res.replace(NOTE + '\n', '')
-    coll_now = sorted(n for n in COLL)
+    st = _css(doc)
+    if st is not None:
+        st.text = re.sub(re.escape(MARK[0]) + '.*?' + re.escape(MARK[1]), '', st.text or '', flags=re.S)
+    for c in [c for c in doc.root if not isinstance(c.tag, str) and (c.text or '').strip() == NOTE]:
+        doc.root.remove(c)
+    for p in doc.pops().values():
+        doc.root.remove(p)
+    coll_now = sorted(COLL)
     if coll_now:
-        css = MARK[0] + POP_CSS + ''.join('#n%d:hover~#pop%d,#pop%d:hover{visibility:visible;opacity:1;pointer-events:auto}' % (n, n, n) for n in coll_now) + MARK[1]
-        res = res.replace('</style>', css + '</style>', 1)
-        layer = NOTE + '\n' + '\n'.join('\n'.join(pops[n]) for n in coll_now) + '\n'
-        if '<script' in res:
-            res = res.replace('<script', layer + '<script', 1)
-        else:
-            res = res.replace('</svg>', layer + '</svg>', 1)
+        if st is not None:
+            st.text += MARK[0] + POP_CSS + ''.join('#n%d:hover~#pop%d,#pop%d:hover{visibility:visible;opacity:1;pointer-events:auto}'
+                                                   % (n, n, n) for n in coll_now) + MARK[1]
+        at = next((i for i, e in enumerate(doc.root) if dom.tag(e) == 'script'), len(doc.root))
+        note = dom.ET.Comment(' ' + NOTE + ' ')
+        note.tail = '\n'
+        for j, e in enumerate([note] + [pops[n] for n in coll_now]):
+            e.tail = '\n'
+            doc.root.insert(at + j, e)
     for n in sorted(new_coll):
         log.append('collapsed #%d: %s (%.0fpx tall)' % (n, COLL[n], NEWH[n]))
     for n in sorted(set(expand_nums)):
         log.append('expanded #%d' % n)
-    return res, log
+    return log
 
 
-def settle(before, after):
+def settle(before, doc):
     """No stale state after a collapse: the arrows re-attached by shape that are now invalid (an end off its box, a run through a box,
     a run too close beside another) are routed again, with their labels (model.settle), the jump arcs are redone and every label that
-    sits badly is placed again. touched: the arrows with an end on a box whose rectangle changed. Returns (text, rerouted, problems)."""
-    import model, svgmeta
-    old, new = parse(before)[1], parse(after)[1]
-    changed = {n for n, b in new.items() if n in old and any(abs(b[k] - old[n][k]) > .01 for k in 'xywh')}
-    touched = [at[:2] for at in (svgmeta.arrow_of(l) for l in after.split('\n') if svgmeta.is_arrow(l)) if at and set(at[:2]) & changed]
-    return model.settle(before, after, touched)
+    sits badly is placed again. before: a copy of the document from before the collapse. Returns (rerouted, problems)."""
+    import model
+    old, new = before.box_rects(), doc.box_rects()
+    changed = {n for n, b in new.items() if n in old and any(abs(u - v) > .01 for u, v in zip(b, old[n]))}
+    touched = [k[:2] for k in (dom.key(p) for p in doc.arrows()) if k and set(k[:2]) & changed]
+    return model.settle(before, doc, touched)
 
 
 def main():
@@ -560,14 +476,20 @@ def main():
             i += 1
         else:
             sys.exit('unknown option ' + a)
-    s = open(src, encoding='utf-8').read()
-    res, log = process(s, sets, moves, shrink, cue, exp, rem, center)
-    res, n, problems = settle(s, res)
+    doc = dom.load(src)
+    before = doc.copy()
+    log = process(doc, sets, moves, shrink, cue, exp, rem, center)
+    n, problems = settle(before, doc)
     log += ['%d arrows routed again (the collapse left them invalid)' % n] + ['PROBLEM ' + p for p in problems]
-    open(dst, 'w', encoding='utf-8').write(res)
+    doc.write(dst)
     print('\n'.join(log) or 'nothing to do')
     print(__import__('push').report(), end='')
     print('wrote', dst)
+
+
+def _css(doc):
+    """The <style> element of the page (draw.defs puts it in <defs>)."""
+    return next(iter(doc.root.iter(dom.T('style'))), None)
 
 
 if __name__ == '__main__':

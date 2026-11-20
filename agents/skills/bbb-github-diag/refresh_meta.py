@@ -458,11 +458,11 @@ def main():
                 if live[n].get('kind') == 'PR':
                     f.write('%d\t%s\n' % (n, live[n]['opener']))
 
-if __name__ == '__main__':
-    main()
-
-
 def _pills_kinds(doc):
     import svg_state
     bx = doc.boxes()
     return ({n: svg_state.pill_of(b) or '?' for n, b in bx.items()}, {n: box_header.kind_of(b) or '?' for n, b in bx.items()})
+
+
+if __name__ == '__main__':
+    main()

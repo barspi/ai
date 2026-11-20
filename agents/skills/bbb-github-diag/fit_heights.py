@@ -18,10 +18,10 @@ nothing is written (exit 1), unless --force. The pop-ups do not change: they are
 
 build.py runs fit() after routing, so a new diagram never keeps the reserved room.
 """
-import collections, os, re, sys, tempfile
+import collections, os, sys, tempfile
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import collapse, draw, hops, model, svgmeta
+import collapse, dom, draw, hops, model, svgmeta
 
 
 def side_need(k):
@@ -44,41 +44,41 @@ MARGIN = 12.0       # an arrow end keeps this far from the top and bottom corner
 GAP = 20.0          # and this far from the next end on the same side (layout.attach for a collapsed box)
 
 
-def shrink(text, keep=()):
-    """Move the arrow ends and shorten the boxes. Returns (text, [(box, old height, new height)]). No repair here.
-    A straight arrow (two points) keeps both ends where they are, so it stays straight: the box keeps the height that holds them.
-    The end of a bent arrow moves only when it falls outside the shorter side, to the nearest free place (GAP from the other ends),
-    and the straight stretch that comes into it moves with it. Boxes in `keep` keep their height."""
-    lines, box, _, _ = collapse.parse(text)
-    sc, _ = model.read(text)
-    ends = collections.defaultdict(list)                    # box -> [(line index, 0 or -1, side)]
-    for i, ln in enumerate(lines):
-        if ln.startswith('<path d="M') and 'marker-end' in ln:
-            pts = model.arrow_points(ln)
-            for k in (0, -1):
-                for n, r in sc.boxes.items():
-                    s = model._side(pts[k], r)
-                    if s:
-                        ends[n].append((i, k, s))
-                        break
-    paths = {}                                              # line index -> corner points, as changed so far
-    get = lambda i: paths.setdefault(i, straight(model.arrow_points(lines[i])))
+def shrink(doc, keep=()):
+    """Move the arrow ends and shorten the boxes, in doc. Returns ([(box, old height, new height)], [path elements changed]). No
+    repair here. A straight arrow (two points) keeps both ends where they are, so it stays straight: the box keeps the height that
+    holds them. The end of a bent arrow moves only when it falls outside the shorter side, to the nearest free place (GAP from the
+    other ends), and the straight stretch that comes into it moves with it. Boxes in `keep` keep their height."""
+    sc, _ = model.read(doc)
+    els = doc.arrows()
+    ends = collections.defaultdict(list)                    # box -> [(arrow index, 0 or -1, side)]
+    for i, p in enumerate(els):
+        pts = sc.arrows[i]
+        for k in (0, -1):
+            for n, r in sc.boxes.items():
+                s = model._side(pts[k], r)
+                if s:
+                    ends[n].append((i, k, s))
+                    break
+    paths = {}                                              # arrow index -> corner points, as changed so far
+    get = lambda i: paths.setdefault(i, straight(sc.arrows[i]))
     changed = []
-    for n in sorted(box):
-        b = box[n]
-        if not b['coll'] or n in keep:
+    groups = doc.boxes()
+    for n in sorted(groups):
+        g = groups[n]
+        if not dom.is_collapsed(g) or n in keep:
             continue
-        x, y = b['x'], b['y']
-        base = collapse.HC_TWO if collapse.two_lines(lines[b['a']:b['b'] + 1]) else collapse.HC
+        x, y, _, bh = dom.box_rect(g)
+        base = collapse.HC_TWO if collapse.two_lines(g) else collapse.HC
         count = collections.Counter(s for _, _, s in ends[n])
-        side = {'L': [], 'R': []}                            # (y of the end, line, end, fixed)
+        side = {'L': [], 'R': []}                            # (y of the end, arrow, end, fixed)
         for i, k, s in ends[n]:
             if s in side:
                 pts = get(i)
                 side[s].append((pts[0 if k == 0 else -1][1], i, k, len(pts) == 2))
         fixed_low = max([ey - y + MARGIN for es in side.values() for ey, _, _, f in es if f] + [0])
         new_h = float(round(max(base, side_need(count['L']), side_need(count['R']), fixed_low)))
-        if new_h >= b['h'] - 0.5:
+        if new_h >= bh - 0.5:
             continue
         lo, hi = y + MARGIN, y + new_h - MARGIN
         for s, es in side.items():
@@ -100,75 +100,75 @@ def shrink(text, keep=()):
                 if abs(pts[nb][1] - pts[kk][1]) < 0.5:     # the horizontal stretch into the end moves with it
                     pts[nb] = (pts[nb][0], ny)
                 pts[kk] = (pts[kk][0], ny)
-        if new_h >= b['h'] - 0.5:
+        if new_h >= bh - 0.5:
             continue
         for i, k, s in ends[n]:
             if s == 'B':
                 pts = get(i)
                 kk = 0 if k == 0 else len(pts) - 1
                 pts[kk] = (pts[kk][0], y + new_h)
-        changed.append((n, b['h'], new_h))
+        changed.append((n, bh, new_h))
     for i, pts in paths.items():
-        d = 'M' + ' L'.join('%s,%s' % (draw.fmt(px), draw.fmt(py)) for px, py in straight(pts))
-        lines[i] = re.sub(r'd="[^"]*"', 'd="%s"' % d, lines[i], count=1)
+        dom.set_points(els[i], straight(pts))
     for n, _, h in changed:
-        collapse.set_height(lines, n, h)
-    return '\n'.join(lines), changed, sorted(paths)
+        collapse.set_height(doc, n, h)
+    return changed, [els[i] for i in sorted(paths)]
 
 
-def fit(text, tries=4):
-    """shrink(), then repair, jump arcs and labels. When a moved arrow is left with no stretch for its label (20px of shaft each side),
-    the boxes at its two ends keep their height and the whole step runs again from the input, at most `tries` times.
-    Returns (text, changed, rerouted, problems, invalid before, invalid after, kept)."""
+def fit(doc, tries=4):
+    """shrink(), then repair, jump arcs and labels, on a copy of doc per try. When a moved arrow is left with no stretch for its label
+    (20px of shaft each side), the boxes at its two ends keep their height and the whole step runs again from the input, at most
+    `tries` times. The last try is kept in doc. Returns (changed, rerouted, problems, invalid before, invalid after, kept)."""
     import route
-    before = model.repair(text, count_only=True)[1]
+    before = model.repair(doc, count_only=True)[0]
     keep = set()
+    t, changed, rerouted, bad, failed = doc, [], 0, [], []
     for _ in range(tries):
-        res, changed, moved = shrink(text, keep)
+        t = doc.copy()
+        changed, moved = shrink(t, keep)
         if not changed:
-            return text, [], 0, [], before, before, keep
-        res, _, _ = hops.add_hops(res)
-        res, rerouted, bad = model.repair(res)
-        res, _, _ = hops.add_hops(res)
-        res, _, failed = model.relabel(res, hop_pad=20, redo=set(moved))     # the labels of the arrows that moved, placed again
+            return [], 0, [], before, before, keep
+        hops.add_hops(t)
+        rerouted, bad = model.repair(t)
+        hops.add_hops(t)
+        moved = [p for p in moved if p in t.arrows()]
+        _, failed = model.relabel(t, hop_pad=20, redo=moved)     # the labels of the arrows that moved, placed again
         short = [(x, y) for x, y, why in failed if 'shaft' in why or 'straight stretch' in why]
         if not short:
             break
-        lines = res.split('\n')
-        sc, _ = model.read(res)
+        sc, _ = model.read(t)
         shortened = {c[0] for c in changed}
-        words = {}                                          # label centre -> its word
-        for j in range(len(lines)):
-            lab = draw.label_at(lines, j)
-            if lab:
-                words[(round(lab[0] + lab[2] / 2), round(lab[1] + lab[3] / 2))] = lab[5]
+        words = {(round(cx), round(cy)): dom.label_word(lab) for lab in t.labels() for cx, cy in [dom.label_centre(lab)]}
         grown = set()
         for x, y in short:                                  # the moved arrow of that label's word nearest to it; the shortened box at its ends
             word = min(words.items(), key=lambda kv: abs(kv[0][0] - x) + abs(kv[0][1] - y))[1] if words else None
-            mine = [i for i in moved if (svgmeta.arrow_of(lines[i]) or (0, 0, word))[2] == word] or list(moved)
-            dist = lambda i: min([abs(c - (y if o == 'h' else x)) + max(0, lo - (x if o == 'h' else y), (x if o == 'h' else y) - hi)
-                                  for o, c, lo, hi in route.segments(model.arrow_points(lines[i]))] or [1e18])
-            pts = model.arrow_points(lines[min(mine, key=dist)])
-            grown |= {n for p in (pts[0], pts[-1]) for n, r in sc.boxes.items() if model._side(p, r)} & shortened
+            mine = [p for p in moved if (dom.key(p) or (0, 0, word))[2] == word] or list(moved)
+            if not mine:
+                continue
+            dist = lambda p: min([abs(c - (y if o == 'h' else x)) + max(0, lo - (x if o == 'h' else y), (x if o == 'h' else y) - hi)
+                                  for o, c, lo, hi in route.segments(dom.points(p))] or [1e18])
+            pts = dom.points(min(mine, key=dist))
+            grown |= {n for q in (pts[0], pts[-1]) for n, r in sc.boxes.items() if model._side(q, r)} & shortened
         if not grown - keep:
             break
         keep |= grown
-    after = model.repair(res, count_only=True)[1]
-    return res, changed, rerouted, bad + ['label near (%d,%d): %s' % f for f in failed], before, after, keep
+    doc.take(t)
+    after = model.repair(doc, count_only=True)[0]
+    return changed, rerouted, bad + ['label near (%d,%d): %s' % f for f in failed], before, after, keep
 
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     if len(args) != 2:
         sys.exit(__doc__)
-    text = open(args[0], encoding='utf-8').read()
-    res, changed, rerouted, problems, before, after, kept = fit(text)
+    doc = dom.load(args[0])
+    changed, rerouted, problems, before, after, kept = fit(doc)
     if after > before and '--force' not in sys.argv:
         print('REFUSED: fitting would leave %d arrows invalid (%d before). Nothing written.' % (after, before))
         for p in problems:
             print('PROBLEM', p)
         sys.exit(1)
-    open(args[1], 'w', encoding='utf-8').write(res)
+    doc.write(args[1])
     print('%d collapsed boxes shortened by %.0fpx in all; %d arrows routed again%s' % (len(changed), sum(o - h for _, o, h in changed), rerouted,
           '; kept their height for a label: %s' % ' '.join('#%d' % n for n in sorted(kept)) if kept else ''))
     for n, o, h in changed:

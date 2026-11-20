@@ -18,24 +18,23 @@ Nothing is written when the result has more invalid arrows than the input (exit 
 import collections, os, re, sys, tempfile
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import collapse, draw, fit_heights, hops, model, route, svgmeta
+import dom, draw, fit_heights, hops, model, route, svgmeta
 
 GAP = 28.0
 
 
-def plan(text, hold=()):
+def plan(doc, hold=()):
     """{box: new top y} and the arrows each move makes straight."""
-    lines, box, _, frames = collapse.parse(text)
-    sc, _ = model.read(text)
+    sc, _ = model.read(doc)
+    frames = [dom.frame_rect(f) for f in doc.frames()]
     rect = {n: list(r) for n, r in sc.boxes.items()}
     degree = collections.Counter()
     has_straight = set()                                  # boxes with a straight (two-point) arrow: moving one would bend it
     zs = []
-    for i, ln in enumerate(lines):
-        if not (ln.startswith('<path d="M') and 'marker-end' in ln):
-            continue
-        pts = fit_heights.straight(model.arrow_points(ln))
-        ends = [next((n for n, r in sc.boxes.items() if model._side(p, r)), None) for p in (pts[0], pts[-1])]
+    els = doc.arrows()
+    for i, p in enumerate(els):
+        pts = fit_heights.straight(sc.arrows[i])
+        ends = [next((n for n, r in sc.boxes.items() if model._side(q, r)), None) for q in (pts[0], pts[-1])]
         for n in ends:
             if n is not None:
                 degree[n] += 1
@@ -43,10 +42,9 @@ def plan(text, hold=()):
                     has_straight.add(n)
         if len(pts) == 4 and None not in ends and ends[0] != ends[1] and abs(pts[0][1] - pts[1][1]) < .01 and abs(pts[2][1] - pts[3][1]) < .01 \
                 and abs(pts[1][0] - pts[2][0]) < .01:
-            at = svgmeta.arrow_of(ln)
+            at = dom.key(p)
             zs.append((abs(pts[3][1] - pts[0][1]), i, ends[0], ends[1], pts[0][1], pts[3][1], pts[0][0], pts[3][0], at[2] if at else 'related'))
-    verticals = [(c, lo, hi, k) for k, ln in enumerate(lines) if ln.startswith('<path d="M') and 'marker-end' in ln
-                 for o, c, lo, hi in route.segments(fit_heights.straight(model.arrow_points(ln))) if o == 'v']
+    verticals = [(c, lo, hi, k) for k in range(len(els)) for o, c, lo, hi in route.segments(fit_heights.straight(sc.arrows[k])) if o == 'v']
 
     def label_fits(i, y, xa, xb, kind):
         """Will the straight line at y from xa to xb carry its label: a free stretch, between the jump arcs where other arrows cross it
@@ -58,8 +56,8 @@ def plan(text, hold=()):
         return max(pieces) >= need
     frame_of = {}
     for n, r in rect.items():
-        inside = [f for f in frames if f['x'] <= r[0] and r[0] + r[2] <= f['x'] + f['w'] and f['y'] <= r[1] and r[1] + r[3] <= f['y'] + f['h']]
-        frame_of[n] = min(inside, key=lambda f: f['w'] * f['h']) if inside else None
+        inside = [f for f in frames if f[0] <= r[0] and r[0] + r[2] <= f[0] + f[2] and f[1] <= r[1] and r[1] + r[3] <= f[1] + f[3]]
+        frame_of[n] = min(inside, key=lambda f: f[2] * f[3]) if inside else None
     moved, out, straightened = set(), {}, []
 
     def free(n, y):
@@ -68,7 +66,7 @@ def plan(text, hold=()):
             if m != n and ox < x + w + GAP and ox + ow + GAP > x and oy < y + h + GAP and oy + oh + GAP > y:
                 return False
         f = frame_of[n]
-        return f is None or (f['y'] + 40 <= y and y + h <= f['y'] + f['h'] - 20)
+        return f is None or (f[1] + 40 <= y and y + h <= f[1] + f[3] - 20)
 
     for _, i, a, b, ya, yb, xa, xb, kind in sorted(zs):
         for n, dy in sorted(((b, ya - yb), (a, yb - ya)), key=lambda t: (degree[t[0]], t[0] != b)):
@@ -83,18 +81,16 @@ def plan(text, hold=()):
     return out, straightened
 
 
-def move_boxes(text, moves):
+def move_boxes(doc, moves):
     """Move boxes vertically, {box: dy}, with their pop-ups, and the ends of the arrows that touch them: an end on a left or right side
     moves with the straight stretch into it, an end on the top or bottom moves alone (its vertical stretch changes length). Nothing
-    else changes. Returns (text, line indexes of the arrows changed)."""
-    lines, box, pop, _ = collapse.parse(text)
-    sc, _ = model.read(text)
+    else changes. Returns the path elements changed."""
+    sc, _ = model.read(doc)
+    els = doc.arrows()
     paths = {}
-    get = lambda i: paths.setdefault(i, fit_heights.straight(model.arrow_points(lines[i])))
-    for i, ln in enumerate(lines):
-        if not (ln.startswith('<path d="M') and 'marker-end' in ln):
-            continue
-        pts0 = model.arrow_points(ln)
+    get = lambda i: paths.setdefault(i, fit_heights.straight(sc.arrows[i]))
+    for i in range(len(els)):
+        pts0 = sc.arrows[i]
         for k in (0, -1):
             n = next((n for n, r in sc.boxes.items() if model._side(pts0[k], r)), None)
             if n not in moves:
@@ -110,29 +106,28 @@ def move_boxes(text, moves):
     for i, pts in paths.items():
         pts = fit_heights.straight(pts)
         if len(pts) < 2:
-            raise ValueError('a move leaves the arrow on line %d with no length' % i)
-        d = 'M' + ' L'.join('%s,%s' % (draw.fmt(x), draw.fmt(y)) for x, y in pts)
-        lines[i] = re.sub(r'd="[^"]*"', 'd="%s"' % d, lines[i], count=1)
+            raise ValueError('a move leaves arrow %s with no length' % (dom.key(els[i]),))
+        dom.set_points(els[i], pts)
     for n, dy in moves.items():
-        spans = [(box[n]['a'], box[n]['b'])] + ([pop[n]] if n in pop else [])
-        for a, b in spans:
-            for k in range(a, b + 1):
-                lines[k] = collapse.shift_y_line(lines[k], dy)
-    return '\n'.join(lines), sorted(paths)
+        doc.move_box(n, 0, dy)
+    return [els[i] for i in sorted(paths)]
 
 
-def straighten(text, tries=4):
-    """Returns (text, straightened [(a, b, moved box, dy)], rerouted, problems, invalid before, invalid after). When an arrow whose
-    end moved loses the room for its label, the box that moved there stays, and the step runs again from the input (at most `tries`)."""
-    before = model.repair(text, count_only=True)[1]
-    _, box, _, _ = collapse.parse(text)
+def straighten(doc, tries=4):
+    """Returns (straightened [(a, b, moved box, dy)], rerouted, problems, invalid before, invalid after); changes doc. When an arrow
+    whose end moved loses the room for its label, the box that moved there stays, and the step runs again from the input on a fresh
+    copy (at most `tries`)."""
+    before = model.repair(doc, count_only=True)[0]
+    rects = doc.box_rects()
     hold = set()
+    t, done, lab_problems = None, [], []
     for _ in range(tries):
-        moves, done = plan(text, hold)
+        moves, done = plan(doc, hold)
         if not moves:
-            return text, [], 0, [], before, before
-        res, changed = move_boxes(text, {n: y - box[n]['y'] for n, y in moves.items()})
-        res, lab_problems = model.replace_labels(text, res, changed)     # the labels of the arrows that changed, placed again on them
+            return [], 0, [], before, before
+        t = doc.copy()
+        changed = move_boxes(t, {n: y - rects[n][1] for n, y in moves.items()})
+        lab_problems = model.replace_labels(t, changed)   # the labels of the arrows that changed, placed again on them
         lost = [p for p in lab_problems if 'no straight stretch' in p]
         if not lost:
             break
@@ -143,27 +138,27 @@ def straighten(text, tries=4):
         if not guilty - hold:
             break
         hold |= guilty
-    res, _, _ = hops.add_hops(res)
-    res, rerouted, bad = model.repair(res)
-    res, _, _ = hops.add_hops(res)
-    res, _, failed = model.relabel(res, hop_pad=20)
-    bad = bad + lab_problems
-    after = model.repair(res, count_only=True)[1]
-    return res, done, rerouted, bad + ['label near (%d,%d): %s' % f for f in failed], before, after
+    doc.take(t)
+    hops.add_hops(doc)
+    rerouted, bad = model.repair(doc)
+    hops.add_hops(doc)
+    _, failed = model.relabel(doc, hop_pad=20)
+    after = model.repair(doc, count_only=True)[0]
+    return done, rerouted, bad + lab_problems + ['label near (%d,%d): %s' % f for f in failed], before, after
 
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     if len(args) != 2:
         sys.exit(__doc__)
-    text = open(args[0], encoding='utf-8').read()
-    res, done, rerouted, problems, before, after = straighten(text)
+    doc = dom.load(args[0])
+    done, rerouted, problems, before, after = straighten(doc)
     if after > before and '--force' not in sys.argv:
         print('REFUSED: %d arrows invalid after, %d before. Nothing written.' % (after, before))
         for p in problems:
             print('PROBLEM', p)
         sys.exit(1)
-    open(args[1], 'w', encoding='utf-8').write(res)
+    doc.write(args[1])
     print('%d arrows made straight; %d arrows routed again' % (len(done), rerouted))
     for a, b, n, dy in done:
         print('  #%d -> #%d: #%d moved %+.0fpx' % (a, b, n, dy))

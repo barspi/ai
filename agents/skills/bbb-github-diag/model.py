@@ -646,7 +646,7 @@ def relabel(doc, hop_pad=0, redo=()):
                 if dup is not None:                         # a second label of an arrow that has its own: left from an older revision
                     doc.labels_g.remove(lab)
                     sc.labels.remove(tuple(rect))
-                    failed.append((round(cx), round(cy), 'WARN: a second label of #%d %s #%d (it has its own): removed' % dom.key(dup)))
+                    failed.append((round(cx), round(cy), 'WARN: a second label of #%d %s #%d (it has its own): removed' % (dom.key(dup)[0], dom.key(dup)[2], dom.key(dup)[1])))
                     continue
                 failed.append((round(cx), round(cy), 'no arrow of this word to attach the label to'))
                 continue
@@ -752,6 +752,36 @@ def tidy(doc):
     n, notes = repair(doc)
     none = finish(doc, None)
     return n, notes + [no_label(x) for x in none]
+
+
+def replace_labels(doc, paths):
+    """After arrows changed shape: the label of each arrow in `paths` (path elements; its label names it) is placed again on its new
+    path with route.place_label_any (20px of shaft; else the best place with less, reported; with no place it is left off). Returns
+    problems."""
+    import draw
+    sc, _ = read(doc)
+    problems = []
+    for p in paths:
+        at = dom.key(p)
+        lab = doc.label_of(p)
+        if not at or lab is None:
+            continue
+        rect = dom.label_box(lab)
+        with sc.hide('labels', rect) as others:
+            got = route.place_label_any(others, dom.points(p), at[2])
+        if not got or got[3]:
+            problems.append('label of #%d %s #%d: %s' % (at[0], at[2], at[1], 'WARN: less than 20px of shaft' if got else
+                                                          'no straight stretch: it is left off'))
+        if got:
+            dom.move_label(lab, got[0], got[1], got[2])
+            w = draw.label_width(at[2])
+            dx, dy = got[2] or (0, 0)
+            sc.labels.remove(tuple(rect))
+            sc.labels.append((got[0] + dx - w / 2, got[1] + dy - 9, w, 18))
+        else:
+            doc.labels_g.remove(lab)
+            sc.labels.remove(tuple(rect))
+    return problems
 
 
 if __name__ == '__main__':

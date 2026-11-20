@@ -596,11 +596,11 @@ def selftest():
     return not bad
 
 
+def _arrow_el(doc, key):
+    return doc.arrow(key) if key else None
+
+
 if __name__ == '__main__':
     if sys.argv[1:] == ['selftest']:
         sys.exit(0 if selftest() else 1)
     sys.exit(__doc__)
-
-
-def _arrow_el(doc, key):
-    return doc.arrow(key) if key else None

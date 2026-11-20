@@ -29,15 +29,12 @@ A moved box that overlaps another box (28px) or crosses a frame border is printe
 listed in the metadata ("nopath") and printed. Nothing is written when the result has more invalid arrows than the input (exit 1),
 unless --force.
 """
-import os, re, sys, tempfile
+import os, sys, tempfile
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import collapse, draw, hops, model, route, svgmeta
+import dom, draw, hops, model, route, svgmeta
 
 GAP = 28.0
-
-
-shift_line = collapse.shift_line                      # every coordinate of one line of markup moved by dx, dy
 
 
 def place(old, spec):
@@ -48,146 +45,129 @@ def place(old, spec):
     return float(spec)
 
 
-def move_and_grow(text, moves, grows):
-    """moves {n: (x, y)}, grows [(frame name, side, px)]. Returns the text."""
-    lines, box, pop, frames = collapse.parse(text)
+def move_and_grow(doc, moves, grows):
+    """moves {n: (x, y)}, grows [(frame name, side, px)]. Changes doc."""
+    rects = doc.box_rects()
     for n, (x, y) in moves.items():
-        b = box[n]
-        dx, dy = x - b['x'], y - b['y']
-        for a, z in [(b['a'], b['b'])] + ([pop[n]] if n in pop else []):
-            for k in range(a, z + 1):
-                lines[k] = shift_line(lines[k], dx, dy)
+        doc.move_box(n, x - rects[n][0], y - rects[n][1])
     for name, side, px in grows:
-        hit = [f for f in frames if svgmeta.frame_name(lines[f['tl']]) == name]
+        hit = [f for f in doc.frames() if dom.frame_name(f) == name]
         if len(hit) != 1:
             raise SystemExit('no frame titled %r' % name)
         f = hit[0]
-        x, y, w, h = f['x'], f['y'], f['w'], f['h']
+        x, y, w, h = dom.frame_rect(f)
         if side == 'right':
             w += px
         elif side == 'bottom':
             h += px
         elif side == 'left':
             x, w = x - px, w + px
-            lines[f['tl']] = shift_line(lines[f['tl']], -px, 0)
         elif side == 'top':
             y, h = y - px, h + px
-            lines[f['tl']] = shift_line(lines[f['tl']], 0, -px)
         else:
             raise SystemExit('side must be left, right, top or bottom')
-        r = lines[f['rl']]
-        for k, v in (('x', x), ('y', y), ('width', w), ('height', h)):
-            r = re.sub(r'\b%s="[\d.-]+"' % k, '%s="%s"' % (k, collapse.fmt(v)), r, count=1)
-        lines[f['rl']] = r
-    text = '\n'.join(lines)
-    where = svgmeta.drawn_frames(text)
+        dom.set_frame_rect(f, (x, y, w, h))                # the title moves with a left or top side
+    where = svgmeta.drawn_frames(doc)
     for n in moves:
-        text = svgmeta.set_box(text, n, frame=where.get(n))
-    return text
+        svgmeta.set_box(doc, n, frame=where.get(n))
 
 
-def problems_of_place(text, moved):
-    lines, box, _, frames = collapse.parse(text)
+def problems_of_place(doc, moved):
+    boxes = doc.box_rects()
+    frames = [(dom.frame_rect(f), dom.frame_name(f)) for f in doc.frames()]
     out = []
     for n in moved:
-        b = box[n]
-        for m, o in box.items():
-            if m != n and o['x'] < b['x'] + b['w'] + GAP and o['x'] + o['w'] + GAP > b['x'] and o['y'] < b['y'] + b['h'] + GAP and o['y'] + o['h'] + GAP > b['y']:
+        bx, by, bw, bh = boxes[n]
+        for m, (ox, oy, ow, oh) in boxes.items():
+            if m != n and ox < bx + bw + GAP and ox + ow + GAP > bx and oy < by + bh + GAP and oy + oh + GAP > by:
                 out.append('#%d is closer than %dpx to #%d' % (n, GAP, m))
-        for f in frames:
-            inside = f['x'] <= b['x'] and b['x'] + b['w'] <= f['x'] + f['w'] and f['y'] <= b['y'] and b['y'] + b['h'] <= f['y'] + f['h']
-            apart = b['x'] + b['w'] < f['x'] or b['x'] > f['x'] + f['w'] or b['y'] + b['h'] < f['y'] or b['y'] > f['y'] + f['h']
+        for (fx, fy, fw, fh), name in frames:
+            inside = fx <= bx and bx + bw <= fx + fw and fy <= by and by + bh <= fy + fh
+            apart = bx + bw < fx or bx > fx + fw or by + bh < fy or by > fy + fh
             if not inside and not apart:
-                out.append('#%d crosses the border of frame %r' % (n, f['name']))
+                out.append('#%d crosses the border of frame %r' % (n, name))
     return out
 
 
-def take_out(lines, i):
-    """Line indexes of the arrow on line i and of its label (a label of its word centred on one of its stretches)."""
-    return [i] + list(model.label_lines(lines, i))
-
-
-def fit_frames(text, homes):
+def fit_frames(doc, homes):
     """Grow each frame that a moved box now reaches below, by frames.grow (what lies below moves down; the box itself is a member of
     the frame and stays where it was asked to go), so that the box keeps frames.BOTTOM_PAD px above the bottom border. homes {box:
     frame rect it was in before the move}; a box moved into another frame belongs to that one now (data-frame follows) and is not
     followed; one moved out of its frame sideways or above it is not followed either (problems_of_place reports it). All the moved
-    boxes of one frame are members of one growth, so none is pushed by another's. Returns (text, line indexes of the arrows the pushes cut, [(frame title, px)])."""
+    boxes of one frame are members of one growth, so none is pushed by another's. Changes doc; returns ([path elements the pushes
+    cut], [(frame title, px)])."""
     import frames
-    cut, grown = set(), []
-    _, box, _, frs = collapse.parse(text)
-    rects = [(f['x'], f['y'], f['w'], f['h']) for f in frs]
+    cut, grown = [], []
+    boxes = doc.box_rects()
+    rects = [dom.frame_rect(f) for f in doc.frames()]
     by_home = {}                                           # frame rect -> the moved boxes it follows
     for n, home in homes.items():
-        r = (box[n]['x'], box[n]['y'], box[n]['w'], box[n]['h'])
+        r = boxes[n]
         other = [f for f in rects if route.holds(f, r) and not route.holds(f, home)]
         if home[0] <= r[0] and r[0] + r[2] <= home[0] + home[2] and home[1] <= r[1] and not other:
             by_home.setdefault(home, []).append(n)          # still in, or under, its own frame and not moved into another one
-    names = {home: frames.name_of(text, home) for home in by_home}    # a frame is found again by its title
+    names = {home: frames.name_of(doc, home) for home in by_home}    # a frame is found again by its title
     for home, ns in by_home.items():                       # one growth per frame, for all its moved boxes at once
-        _, box, _, frs = collapse.parse(text)
-        r = frames.by_name(text, names[home])
-        f = {'x': r[0], 'y': r[1], 'w': r[2], 'h': r[3], 'name': names[home]}
-        need = max(box[n]['y'] + box[n]['h'] for n in ns) + frames.BOTTOM_PAD - (f['y'] + f['h'])
+        boxes = doc.box_rects()
+        f = frames.by_name(doc, names[home])
+        need = max(boxes[n][1] + boxes[n][3] for n in ns) + frames.BOTTOM_PAD - (f[1] + f[3])
         if need > 0:
-            push = frames.grow(text, (f['x'], f['y'], f['w'], f['h']), need, members=set(ns))
-            text, cut = push.text, cut | set(push.cut)
-            grown.append((f['name'], need))
-    return text, sorted(cut), grown
+            push = frames.grow(doc, f, need, members=set(ns))
+            cut += [p for p in push.cut if p not in cut]
+            grown.append((names[home], need))
+    return cut, grown
 
 
-def grow_bottoms(text, grows):
+def grow_bottoms(doc, grows):
     """The --grow requests that move a bottom border down: frames.grow, the one operation that makes room (what lies below moves down
-    by as much). Returns (text, line indexes of the arrows the pushes cut, the other requests)."""
+    by as much). Changes doc; returns ([path elements the pushes cut], the other requests)."""
     import frames
-    cut, rest = set(), []
+    cut, rest = [], []
     for name, side, px in grows:
-        lines, _, _, frs = collapse.parse(text)
-        hit = [f for f in frs if svgmeta.frame_name(lines[f['tl']]) == name]
+        hit = [f for f in doc.frames() if dom.frame_name(f) == name]
         if side == 'bottom' and px > 0 and len(hit) == 1:
-            push = frames.grow(text, (hit[0]['x'], hit[0]['y'], hit[0]['w'], hit[0]['h']), px)
-            text, cut = push.text, cut | set(push.cut)
+            push = frames.grow(doc, dom.frame_rect(hit[0]), px)
+            cut += [p for p in push.cut if p not in cut]
         else:
             rest.append((name, side, px))
-    return text, sorted(cut), rest
+    return cut, rest
 
 
-def move(text, moves, grows=(), extra=(), sides=None, keep_out=()):
-    """Returns (text, routed [(a, b, bends, room)], failed [(a, b, why)], place problems). Every arrow of a moved box, every arrow
-    named in extra, and every arrow a frame push cut is routed again (model.route_arrows); then model.settle routes again any other
-    arrow the move left invalid (a box moved onto it). Nothing is left for a later step."""
-    before = text
-    lines = text.split('\n')
-    todo = [i for i, ln in enumerate(lines) if svgmeta.is_arrow(ln) and (lambda at: at and (at.a in moves or at.b in moves or at[:2] in extra))(model.arrow_at(ln))]
-    sc0, _ = model.read(text)
+def move(doc, moves, grows=(), extra=(), sides=None, keep_out=()):
+    """Returns (routed [(a, b, bends, room)], failed [(a, b, why)], place problems); changes doc. Every arrow of a moved box, every
+    arrow named in extra, and every arrow a frame push cut is routed again (model.route_arrows); then model.settle routes again any
+    other arrow the move left invalid (a box moved onto it). Nothing is left for a later step."""
+    before = doc.copy()
+    todo = [p for p in doc.arrows() if (lambda at: at and (at.a in moves or at.b in moves or at[:2] in extra))(model.arrow_at(p))]
+    sc0, _ = model.read(doc)
     homes = {n: route.frame_of(sc0, n) for n in moves if n in sc0.boxes}
-    text, cut0, grows = grow_bottoms(text, grows)
-    text = move_and_grow(text, moves, grows)
-    text, cut, grown = fit_frames(text, {n: r for n, r in homes.items() if r})
-    where_now = svgmeta.drawn_frames(text)                # after every growth: the frame each moved box is in now
+    cut0, grows = grow_bottoms(doc, grows)
+    move_and_grow(doc, moves, grows)
+    cut, grown = fit_frames(doc, {n: r for n, r in homes.items() if r})
+    where_now = svgmeta.drawn_frames(doc)                 # after every growth: the frame each moved box is in now
     for n in moves:
-        text = svgmeta.set_box(text, n, frame=where_now.get(n))
-    pushed_lines = set(cut0 + cut) - set(todo)            # cut by a push, not asked for: kept as it was when it finds no path
-    text, pend = model.take_out(text, todo + sorted(pushed_lines), sides, pin=set(sides or {}) | set(extra), keep=pushed_lines)
-    text, _, _ = hops.add_hops(text)                     # the jump arcs over the arrows just taken out go before routing
-    where = problems_of_place(text, moves) + ['frame "%s" grown %dpx (what lies below moved down)' % g for g in grown]
-    frs = model.read(text)[0].frames                      # a left, right or top --grow, or a shrink, moves no neighbour
+        svgmeta.set_box(doc, n, frame=where_now.get(n))
+    pushed = [p for p in cut0 + cut if p not in todo]      # cut by a push, not asked for: kept as it was when it finds no path
+    pend = model.take_out(doc, todo + pushed, sides, pin=set(sides or {}) | set(extra), keep=pushed)
+    hops.add_hops(doc)                                     # the jump arcs over the arrows just taken out go before routing
+    where = problems_of_place(doc, moves) + ['frame "%s" grown %dpx (what lies below moved down)' % g for g in grown]
+    frs = model.read(doc)[0].frames                       # a left, right or top --grow, or a shrink, moves no neighbour
     where += ['frames at (%d,%d) and (%d,%d) overlap after --grow: grow the bottom side instead (what lies below moves down)'
               % (a[0], a[1], b[0], b[1]) for k, a in enumerate(frs) for b in frs[k + 1:]
               if a[0] < b[0] + b[2] - 1 and b[0] < a[0] + a[2] - 1 and a[1] < b[1] + b[3] - 1 and b[1] < a[1] + a[3] - 1]
-    res = model.route_arrows(text, pend, keep_out)
+    res = model.route_arrows(doc, pend, keep_out)
     where += ['frame "%s" inflated (%s) to make room for an arrow' % g for g in res.grown]
-    text, _, more = model.settle(before, res.text, [(p.a, p.b) for p in pend])
+    _, more = model.settle(before, doc, [(p.a, p.b) for p in pend])
     where += more
     kept = {(p.a, p.b) for p in pend if p.keep}
     failed = [(a, b, why + (': its old path stays (a frame push cut it)' if (a, b) in kept else '')) for a, b, _, why in res.failed]
     failed += [(a, b, why) for a, b, _, why in res.noted]           # not drawn, in "nopath" already (model.route_arrows)
     if failed:
-        meta = svgmeta.read(text)
+        meta = svgmeta.read(doc)
         for a, b, kind, _ in (f for f in res.failed if f[:2] not in kept):
             svgmeta.add_nopath(meta, a, b, kind, 'no path after move.py')
-        text = svgmeta.write(text, meta)
-    return text, res.routed, failed, where + [model.no_label(x) for x in res.unlabelled]
+        svgmeta.write(doc, meta)
+    return res.routed, failed, where + [model.no_label(x) for x in res.unlabelled]
 
 
 def main():
@@ -218,28 +198,29 @@ def main():
     if len(args) < 2:
         sys.exit(__doc__)
     src, out = args[0], args[1]
-    text = open(src, encoding='utf-8').read()
-    _, box, _, _ = collapse.parse(text)
+    doc = dom.load(src)
+    boxes = doc.box_rects()
     moves = {}
     for m in args[2:]:
         ns, xy = m.split('@')
         sx, sy = xy.split(',')
         n = int(ns.lstrip('#'))
-        moves[n] = (place(box[n]['x'], sx), place(box[n]['y'], sy))
-    before = model.repair(text, count_only=True)[1]
-    res, routed, failed, where = move(text, moves, grows, extra, sides, keep_out)
-    after = model.repair(res, count_only=True)[1]
+        moves[n] = (place(boxes[n][0], sx), place(boxes[n][1], sy))
+    before = model.repair(doc, count_only=True)[0]
+    n0 = model.count_arrows(doc)
+    routed, failed, where = move(doc, moves, grows, extra, sides, keep_out)
+    after = model.repair(doc, count_only=True)[0]
     if after > before and '--force' not in sys.argv:
         print('REFUSED: %d arrows invalid after, %d before. Nothing written.' % (after, before))
         sys.exit(1)
     lost = sum(1 for f in failed if 'its old path stays' not in f[2])
-    want, got = model.count_arrows(text) - lost, model.count_arrows(res)   # a failed arrow is left out (nopath); no other may go
+    want, got = n0 - lost, model.count_arrows(doc)         # a failed arrow is left out (nopath); no other may go
     if got != want:
         print('REFUSED: %d arrows after, %d expected (%d before, %d left out). Nothing written.' % (got, want, want + lost, lost))
         sys.exit(1)
-    open(out, 'w', encoding='utf-8').write(res)
+    doc.write(out)
     for n, (x, y) in moves.items():
-        print('#%d: x %s y %s' % (n, collapse.fmt(x), collapse.fmt(y)))
+        print('#%d: x %s y %s' % (n, dom.fmt(x), dom.fmt(y)))
     for a, b, bends, room in routed:
         print('#%d -> #%d: %d bends%s' % (a, b, bends, '' if room else ' (WARN: no path of the cheapest had room for the full label)'))
     for p in where:
