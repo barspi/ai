@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Shrink every collapsed box to the height its drawn arrows need, keeping its top edge where it is. Nothing else moves.
 
-usage: fit_heights.py IN.svg OUT.svg [--force]
+usage: fit_heights.py IN.svg OUT.svg [--force] [--only N,N]
+
+--only N,N shrinks only these boxes; every other box keeps its height (the user names the boxes to collapse more).
 
 Why: layout.py sizes a box before any arrow is routed, so it reserves room on the sides of a collapsed box for the arrows the router
 will add (36px each, see layout.plan). That is an estimate; once the arrows are drawn, the room that was not used is given back here.
@@ -22,6 +24,9 @@ import collections, os, sys, tempfile
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import collapse, dom, draw, hops, model, svgmeta
+
+
+ON_ARROW = 12.0          # a label centre this close to an arrow's path sits on it (labels are drawn on their own arrow)
 
 
 def side_need(k):
@@ -115,13 +120,14 @@ def shrink(doc, keep=()):
     return changed, [els[i] for i in sorted(paths)]
 
 
-def fit(doc, tries=4):
+def fit(doc, tries=4, only=None):
     """shrink(), then repair, jump arcs and labels, on a copy of doc per try. When a moved arrow is left with no stretch for its label
     (20px of shaft each side), the boxes at its two ends keep their height and the whole step runs again from the input, at most
-    `tries` times. The last try is kept in doc. Returns (changed, rerouted, problems, invalid before, invalid after, kept)."""
+    `tries` times. The last try is kept in doc. `only`: the boxes that may shrink (None: all). Returns (changed, rerouted, problems,
+    invalid before, invalid after, kept)."""
     import route
     before = model.repair(doc, count_only=True)[0]
-    keep = set()
+    keep = set() if only is None else set(doc.boxes()) - set(only)
     t, changed, rerouted, bad, failed = doc, [], 0, [], []
     for _ in range(tries):
         t = doc.copy()
@@ -133,7 +139,10 @@ def fit(doc, tries=4):
         hops.add_hops(t)
         moved = [p for p in moved if p in t.arrows()]
         _, failed = model.relabel(t, hop_pad=20, redo=moved)     # the labels of the arrows that moved, placed again
-        short = [(x, y) for x, y, why in failed if 'shaft' in why or 'straight stretch' in why]
+        dist = lambda p, x, y: min([abs(c - (y if o == 'h' else x)) + max(0, lo - (x if o == 'h' else y), (x if o == 'h' else y) - hi)
+                                    for o, c, lo, hi in route.segments(dom.points(p))] or [1e18])
+        short = [(x, y) for x, y, why in failed if ('shaft' in why or 'straight stretch' in why)   # relabel reports every label;
+                 and min([dist(p, x, y) for p in moved] or [1e18]) <= ON_ARROW]                    # only those on a moved arrow count
         if not short:
             break
         sc, _ = model.read(t)
@@ -145,9 +154,7 @@ def fit(doc, tries=4):
             mine = [p for p in moved if (dom.key(p) or (0, 0, word))[2] == word] or list(moved)
             if not mine:
                 continue
-            dist = lambda p: min([abs(c - (y if o == 'h' else x)) + max(0, lo - (x if o == 'h' else y), (x if o == 'h' else y) - hi)
-                                  for o, c, lo, hi in route.segments(dom.points(p))] or [1e18])
-            pts = dom.points(min(mine, key=dist))
+            pts = dom.points(min(mine, key=lambda p: dist(p, x, y)))
             grown |= {n for q in (pts[0], pts[-1]) for n, r in sc.boxes.items() if model._side(q, r)} & shortened
         if not grown - keep:
             break
@@ -158,11 +165,18 @@ def fit(doc, tries=4):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    argv = sys.argv[1:]
+    only = None
+    if '--only' in argv:
+        k = argv.index('--only')
+        only = {int(n) for n in argv[k + 1].split(',')}
+        del argv[k:k + 2]
+    args = [a for a in argv if not a.startswith('--')]
     if len(args) != 2:
         sys.exit(__doc__)
     doc = dom.load(args[0])
-    changed, rerouted, problems, before, after, kept = fit(doc)
+    changed, rerouted, problems, before, after, kept = fit(doc, only=only)
+    kept -= set(doc.boxes()) - only if only else set()      # report only the named boxes that kept their height for a label
     if after > before and '--force' not in sys.argv:
         print('REFUSED: fitting would leave %d arrows invalid (%d before). Nothing written.' % (after, before))
         for p in problems:

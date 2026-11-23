@@ -34,6 +34,10 @@ the whole need; a frame moves rigidly with all it holds, by the same cascade as 
 arrow, routed again, is no longer crazy (or at most DETOUR_GAIN of its old length) and has a label is kept. Pinned arrows are never
 touched.
 
+Both judge a candidate after settle(), which routes the cut arrows again; that routing may grow a frame, and then what lies beyond
+it moves. That change (layout_change less what push_box declared) is added to the candidate's score, printed in its PUSH line, and
+a candidate whose undeclared change passes HIDDEN_MAX is dropped: a push never moves the picture more than it says.
+
 usage: push.py selftest
 """
 import math, os, sys, tempfile, time
@@ -45,6 +49,7 @@ import dom, draw, frames, route
 GAP = 28.0                  # px a pushed box keeps from the next one when no arrow runs between them (move.GAP)
 PUSH_STEPS = (5, 20, 40)    # px over the label's shortfall: the pushes tried at one end
 PUSH_MAX = 160              # px: no box is pushed further than this for one arrow
+HIDDEN_MAX = PUSH_MAX       # px: a push whose settle() changes the layout more than it declared (layout_change) is not kept
 DETOUR_GAIN = 0.6           # a straightened path is kept only when it is at most this share of the old one
 DETOUR_BENDS = 4            # the probe path may have at most this many bends (a short route, not another detour)
 PROBE_FPROX = 2 * route.G   # px the probe keeps from a frame border (route.FPROX in the real search): it runs in a gap with no lane
@@ -52,6 +57,7 @@ SIDE_OF = {(1, 0): 'right', (-1, 0): 'left', (0, 1): 'bottom', (0, -1): 'top'}
 LOG = []                    # one line per push kept: what moved, by how much, which frames grew (the scripts print it)
 STATS = {'tried': 0, 'kept': 0, 'secs': 0.0}
 DEPTH = {'n': 0}            # > 0 while a push routes what it cut: model.finish then makes no room again
+HIDDEN = {}                 # id(Pushed) -> px of layout change it did not declare (_best; callers match a Pushed by id, so no copy)
 
 
 class Pushed(NamedTuple):
@@ -346,7 +352,24 @@ def _describe(why, key, p):
                    for m, v in sorted(p.moved.items()))
     gr = '; frames grown: ' + ', '.join('"%s" %s %dpx' % g for g in p.grown) if p.grown else ''
     fm = '; frames moved: ' + ', '.join('"%s" (%+g, %+g)' % f for f in p.frames_moved) if p.frames_moved else ''
-    return '%s #%d %s #%d: moved %s%s%s' % (why, key[0], key[2], key[1], mv, gr, fm)
+    h = HIDDEN.get(id(p), 0.0)
+    hd = '; the arrows routed again changed the layout by %dpx more' % h if h >= 1 else ''
+    return '%s #%d %s #%d: moved %s%s%s%s' % (why, key[0], key[2], key[1], mv, gr, fm, hd)
+
+
+def layout_change(before, after):
+    """px the layout changed from before to after: every box's move (|dx| + |dy|), every frame's change of size (|dw| + |dh|, frames
+    matched by title) and the growth of the canvas, summed. Compared with Pushed.disp, which counts the same things for what
+    push_box declared."""
+    b0, b1 = before.box_rects(), after.box_rects()
+    px = sum(abs(b1[n][0] - r[0]) + abs(b1[n][1] - r[1]) for n, r in b0.items() if n in b1)
+    f0 = {dom.frame_name(f): dom.frame_rect(f) for f in before.frames()}
+    for f in after.frames():
+        r, o = dom.frame_rect(f), f0.get(dom.frame_name(f))
+        if o:
+            px += abs(r[2] - o[2]) + abs(r[3] - o[3])
+    (w0, h0), (w1, h1) = before.size(), after.size()
+    return px + max(0.0, w1 - w0) + max(0.0, h1 - h0)
 
 
 def lengths(doc):
@@ -380,9 +403,13 @@ def _best(doc, key, pushed, judge):
         t = judge(settle(doc, p), p)
         if t is None or len(model.invalid(t)) > bad0 or model.count_arrows(t) != n0:
             continue
-        score = p.disp + growth(doc, t, key)
+        hidden = max(0.0, layout_change(doc, t) - p.disp)   # settle() may grow a frame for a cut arrow: what lies beyond moves
+        if hidden > HIDDEN_MAX:
+            continue
+        score = p.disp + hidden + growth(doc, t, key)
         if best is None or score < best[0]:
             best = (score, t, p)
+            HIDDEN[id(p)] = hidden
     if best is None:
         return None
     STATS['kept'] += 1

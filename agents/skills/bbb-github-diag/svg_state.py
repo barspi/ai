@@ -178,6 +178,19 @@ def authors_text(authors):
     return ', '.join(authors) if len(authors) <= 2 else authors[0] + ' et al.'
 
 
+MONO_PAD = 12                        # the checker's right margin for a line of the text column (check_diag: text inside boxes)
+
+
+def merge_text(sha, authors, room):
+    """The merge line of a merged pull request: the longest form that fits `room` px (the checker's own measure): both authors, then
+    the first "et al." (only when narrower: "a et al." can be wider than "a, b"), then the hash alone."""
+    from check_diag import width
+    forms = (['merge %s (%s)' % (sha, ', '.join(authors))] if len(authors) <= 2 else []) + \
+            (['merge %s (%s et al.)' % (sha, authors[0])] if authors else []) + ['merge %s' % sha]
+    forms = [t for k, t in enumerate(forms) if not k or width('mono', t) < width('mono', forms[k - 1])]   # each one narrower
+    return next((t for t in forms if width('mono', t) <= room), forms[-1])
+
+
 def pill_word(state, kind):
     return 'waiting' if state == 'open' and kind == 'PR' else state
 
@@ -564,7 +577,8 @@ def _apply(doc, live, repo, log, report, pop, bands=None, only=None):
                 report.append('#%d: no date line found' % num)
         # merge line
         if kind == 'PR' and l['state'] == 'merged' and l.get('mergeSha') and meta_y is not None:
-            text = 'merge %s (%s)' % (l['mergeSha'], authors_text(l['authors'])) if l['authors'] else 'merge %s' % l['mergeSha']
+            bx, _, bw, _ = dom.box_rect(b)
+            text = merge_text(l['mergeSha'], l['authors'], bx + bw - MONO_PAD - dom.num(dl, 'x'))
             if kids(b, 'text', 'mono'):
                 pass          # an existing merge line is kept: the diagram's author list may follow a convention that GitHub data does not carry
             elif not room(num, 14, b):

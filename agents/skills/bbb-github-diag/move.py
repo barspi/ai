@@ -89,7 +89,7 @@ def problems_of_place(doc, moved):
     return out
 
 
-def fit_frames(doc, homes):
+def fit_frames(doc, homes, titles=None):
     """Grow each frame that a moved box now reaches below, by frames.grow (what lies below moves down; the box itself is a member of
     the frame and stays where it was asked to go), so that the box keeps frames.BOTTOM_PAD px above the bottom border. homes {box:
     frame rect it was in before the move}; a box moved into another frame belongs to that one now (data-frame follows) and is not
@@ -106,7 +106,8 @@ def fit_frames(doc, homes):
         other = [f for f in rects if route.holds(f, r) and not route.holds(f, home)]
         if home[0] <= r[0] and r[0] + r[2] <= home[0] + home[2] and home[1] <= r[1] and not other:
             by_home.setdefault(home, []).append(n)          # still in, or under, its own frame and not moved into another one
-    names = {home: frames.name_of(doc, home) for home in by_home}    # a frame is found again by its title
+    names = {home: (titles or {}).get(home) or frames.name_of(doc, home) for home in by_home}    # a frame is found again by its title
+                                                                  # (taken before a --grow changed its rectangle)
     for home, ns in by_home.items():                       # one growth per frame, for all its moved boxes at once
         boxes = doc.box_rects()
         f = frames.by_name(doc, names[home])
@@ -141,9 +142,11 @@ def move(doc, moves, grows=(), extra=(), sides=None, keep_out=()):
     todo = [p for p in doc.arrows() if (lambda at: at and (at.a in moves or at.b in moves or at[:2] in extra))(model.arrow_at(p))]
     sc0, _ = model.read(doc)
     homes = {n: route.frame_of(sc0, n) for n in moves if n in sc0.boxes}
+    import frames
+    titles = {r: frames.name_of(doc, r) for r in set(homes.values()) if r}   # before any frame grows
     cut0, grows = grow_bottoms(doc, grows)
     move_and_grow(doc, moves, grows)
-    cut, grown = fit_frames(doc, {n: r for n, r in homes.items() if r})
+    cut, grown = fit_frames(doc, {n: r for n, r in homes.items() if r}, titles)
     where_now = svgmeta.drawn_frames(doc)                 # after every growth: the frame each moved box is in now
     for n in moves:
         svgmeta.set_box(doc, n, frame=where_now.get(n))

@@ -236,6 +236,65 @@ def test_one_pr_follow_up():
     check('the follow-up arrow is reported', any('#11' in v and 'follow-up' in v for v in notes.values()), notes)
     check('two pull requests named: a question, naming both', any(x.startswith('#21') and '#11, #12' in x for x in need), need)
     check('only an issue named: a question', any(x.startswith('#22') and 'names #10' in x for x in need), need)
+    spec, _, _ = revise.spec_for('o/r', live, [20], {10, 11, 12}, {'arrows': [{'from': 20, 'to': 10, 'kind': 'related'}]}, texts, kinds)
+    check('an answer arrow adds to the follow-up, it does not replace it',
+          {'from': 11, 'to': 20, 'kind': 'follow-up'} in spec['arrows'] and {'from': 20, 'to': 10, 'kind': 'related'} in spec['arrows'],
+          spec['arrows'])
+    live[9] = rec(9, 'ISSUE', 'older than the pull request it names')
+    texts[9] = ['It also covers what #11 left.']
+    spec, need, _ = revise.spec_for('o/r', live, [9], {10, 11, 12}, {}, texts, kinds)
+    check('an issue older than the one pull request it names is not its follow-up', not spec['arrows'] and need, spec['arrows'])
+
+
+def test_merge_text():
+    import svg_state
+    from check_diag import width
+    full = 'merge 2faa8d430 (op-transactility, ar)'
+    check('merge line: both authors when they fit', svg_state.merge_text('2faa8d430', ['op-transactility', 'ar'], 400) == full)
+    t = svg_state.merge_text('2faa8d430', ['op-transactility', 'ar'], width('mono', full) - 1)
+    check('merge line: no et al. that is wider than both authors', t == 'merge 2faa8d430', t)
+    two = 'merge 0caae416a (syedmustufa, op-transactility)'
+    t = svg_state.merge_text('0caae416a', ['syedmustufa', 'op-transactility'], width('mono', two) - 1)
+    check('merge line: the first et al. when both do not fit', t == 'merge 0caae416a (syedmustufa et al.)', t)
+    t = svg_state.merge_text('0caae416a', ['syedmustufa', 'a', 'b'], width('mono', 'merge 0caae416a') + 1)
+    check('merge line: the hash alone when no author fits', t == 'merge 0caae416a', t)
+
+
+def test_move_with_grow():
+    import move
+    doc, _ = small_chart()
+    try:
+        move.move(doc, {2: (300, 520)}, [('left work', 'right', 40)])       # still inside its frame: fit_frames follows it
+        f = next(f for f in doc.frames() if dom.frame_name(f) == 'left work')
+        check('move.py: a moved box and --grow right of its own frame in one call', dom.frame_rect(f)[2] == 740, dom.frame_rect(f))
+    except Exception as e:
+        check('move.py: a moved box and --grow right of its own frame in one call', False, repr(e))
+
+
+def test_fit_only():
+    import collapse, fit_heights
+    doc, _ = small_chart()
+    collapse.process(doc, {1: 'one', 3: 'three'})
+    for n in (1, 3):
+        collapse.set_height(doc, n, 200)
+    fit_heights.fit(doc, only={1})
+    h1, h3 = dom.box_rect(doc.box(1))[3], dom.box_rect(doc.box(3))[3]
+    check('fit_heights --only: the named box shrinks, the other keeps its height', h1 < 200 and h3 == 200, (h1, h3))
+
+
+def test_push_hidden_change():
+    import push
+    doc, _ = small_chart()
+    key = (1, 2, 'led to')
+    cands = lambda: [push._apply(doc, [(2, 'bottom', 10)])]
+
+    def far(t, _p):                                        # settle() grew a frame: a box the push did not name moved 500px
+        t.move_box(3, 0, 500)
+        return t
+    check('push: a push whose re-routing moves the layout more than it declared is not kept',
+          push._best(doc, key, cands(), far) is None)
+    p = push._best(doc, key, cands(), lambda t, _p: t)
+    check('push: the same push with no undeclared change is kept, hidden 0', p is not None and push.HIDDEN.get(id(p), 0) < 1, p and push.HIDDEN.get(id(p)))
 
 
 if __name__ == '__main__':
@@ -246,5 +305,9 @@ if __name__ == '__main__':
     test_migration()
     test_gql_errors()
     test_one_pr_follow_up()
+    test_merge_text()
+    test_move_with_grow()
+    test_fit_only()
+    test_push_hidden_change()
     print('test_lineage: %s' % ('OK' if not BAD else 'FAILED: ' + '; '.join(BAD)))
     sys.exit(1 if BAD else 0)

@@ -35,14 +35,14 @@ def spec_for(repo, live, adds, boxes, answers, texts=None, kinds=None):
                 if k not in relate.WEAK:
                     rels.append((f, t, k))
                     notes.setdefault((f, t, k), 'the text of #%d says: %s' % (a, s[:100]))
-        rels = sorted(rels, key=lambda r: rank.get(r[2], 99))
-        rels += [(a['from'], a['to'], a['kind']) for a in extra if n in (a['from'], a['to'])]
-        if not rels and rec.get('kind') == 'ISSUE':
+        if not rels and rec.get('kind') == 'ISSUE':   # before the answers: an answer adds an arrow, it does not replace this one
             pr = one_pr_named(n, texts, boxes, kinds, repo)
-            if pr:                                    # an issue filed from the review of a pull request: its follow-up
+            if pr and pr < n:                         # an issue filed after (GitHub numbers in order) from a pull request's review
                 rels.append((pr, n, 'follow-up'))
                 notes[(pr, n, 'follow-up')] = ('#%d names one pull-request box, #%d, and no phrase rule links them: '
                                                'drawn as its follow-up' % (n, pr))
+        rels = sorted(rels, key=lambda r: rank.get(r[2], 99))
+        rels += [(a['from'], a['to'], a['kind']) for a in extra if n in (a['from'], a['to'])]
         if not rels:
             named = sorted({b for body in (texts or {}).get(n, []) for b in _refs(body, repo) if b in boxes and b != n})
             need.append('#%d (%s, %s): %s. Give it an arrow in --answers ("arrows"), or "skip" it'
@@ -87,7 +87,8 @@ def _refs(body, repo):
 
 def one_pr_named(n, texts, boxes, kinds, repo):
     """The one pull-request box that the text of issue n names (body and last comments), when it names exactly one; else None. An issue
-    with no phrase link that names one pull request was filed from that pull request's work or review: a follow-up of it."""
+    with no phrase link that names one pull request was filed from that pull request's work or review: a follow-up of it, when the
+    issue is the newer one (spec_for checks the numbers; an older issue that names a later pull request is a question)."""
     prs = {b for body in (texts or {}).get(n, []) for b in _refs(body, repo)
            if b in boxes and b != n and (kinds or {}).get(b) == 'PR'}
     return prs.pop() if len(prs) == 1 else None
