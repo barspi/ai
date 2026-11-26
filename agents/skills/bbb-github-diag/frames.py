@@ -428,9 +428,10 @@ def inflate(doc, frame, grow_by, profile='linear'):
     lowest = max(r[1] + r[3] for r in new_rects + list(news.values()))
     rightest = max(r[0] + r[2] for r in new_rects + list(news.values()))
     leg = doc.legend_rect()
-    if leg and leg[0] < rightest + 25 and leg[1] < 400:
-        _shift_legend(doc, rightest + 25 - leg[0])
-        rightest = max(rightest, rightest + 25 + leg[2])
+    reach = legend_reach(doc, leg, LEGEND_CLEAR) if leg else None
+    if reach is not None and leg[0] < reach + LEGEND_CLEAR:  # only what lies in the legend's rows pushes it right
+        _shift_legend(doc, reach + LEGEND_CLEAR - leg[0])
+        rightest = max(rightest, reach + LEGEND_CLEAR + leg[2])
     if ox:
         _shift_legend(doc, ox)
     set_canvas_height(doc, lowest + CANVAS_BOTTOM)
@@ -487,6 +488,17 @@ def _corridor_groups(paths, corridor, centres, lab_rect, owner, across_y):
                 ys.append(paths[k[0]][k[1]][1])
         out.append(((min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)), ks, 'l' if all(k[0] == 'label' for k in ks) else 'a'))
     return out
+
+
+LEGEND_CLEAR = 25       # px between the legend and the farthest box or frame in its rows, after an inflation
+
+
+def legend_reach(doc, leg, gap):
+    """The right edge of the farthest box or frame whose rows meet the legend's rows (leg: x, y, w, h), within gap px; None when
+    nothing does. A box far below the legend never pushes it right: it cannot cover it."""
+    rects = list(doc.box_rects().values()) + [dom.frame_rect(f) for f in doc.frames()]
+    rows = [r for r in rects if r[1] < leg[1] + leg[3] + gap and r[1] + r[3] > leg[1] - gap]
+    return max((r[0] + r[2] for r in rows), default=None)
 
 
 def _shift_legend(doc, dx):

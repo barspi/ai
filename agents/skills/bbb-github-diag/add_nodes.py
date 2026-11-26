@@ -50,7 +50,8 @@ GAP_X = 205
 ADJACENT_KINDS = ('closed by', 'work done by', 'child', 'revised by')   # a new box joined to `near` by one of these lands next to it
 ROW_GAP = 30          # px between two boxes of a column (is_free keeps it)
 NEXT_TO_ROWS = 2      # next to `near` on its right: its top within near's height plus this many ROW_GAPs of near's top
-COLUMN_GAP = 80       # px between `near` and a new box right above or under it: a vertical arrow with its label fits between them
+LEGEND_GAP = 60       # px between the legend and the farthest box or frame in its rows
+COLUMN_GAP = 80      # px between `near` and a new box right above or under it: a vertical arrow with its label fits between them
                       # (an 18px label, route.LABEL_SHAFT on each side, an 11px head); next to it in its column: no more than this
 
 
@@ -403,9 +404,9 @@ def add(doc, spec, records=None, src='the diagram'):
 
     sc, info = model.read(doc)
     leg = info['legend']
-    maxx = max(r[0] + r[2] for r in sc.boxes.values())
-    if leg and maxx + 60 > leg[0]:                       # the legend keeps its place right of the farthest box: move it with the new column
-        dx = maxx + 60 - leg[0]
+    maxx = frames.legend_reach(doc, leg, LEGEND_GAP) if leg else None
+    if maxx is not None and maxx + LEGEND_GAP > leg[0]:  # the legend keeps clear of the boxes and frames in its rows: it moves right of them
+        dx = maxx + LEGEND_GAP - leg[0]
         dom.shift(doc.legend_g, dx, 0)
         print('legend moved %s px to the right' % draw.fmt(dx))
     drawn = set()

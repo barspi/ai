@@ -36,7 +36,7 @@ def spec_for(repo, live, adds, boxes, answers, texts=None, kinds=None):
                     rels.append((f, t, k))
                     notes.setdefault((f, t, k), 'the text of #%d says: %s' % (a, s[:100]))
         if not rels and rec.get('kind') == 'ISSUE':   # before the answers: an answer adds an arrow, it does not replace this one
-            pr = one_pr_named(n, texts, boxes, kinds, repo)
+            pr = one_pr_named(n, texts, ends, kinds, repo)   # ends: a pull request added in this run counts as a box too
             if pr and pr < n:                         # an issue filed after (GitHub numbers in order) from a pull request's review
                 rels.append((pr, n, 'follow-up'))
                 notes[(pr, n, 'follow-up')] = ('#%d names one pull-request box, #%d, and no phrase rule links them: '

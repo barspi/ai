@@ -244,6 +244,12 @@ def test_one_pr_follow_up():
     texts[9] = ['It also covers what #11 left.']
     spec, need, _ = revise.spec_for('o/r', live, [9], {10, 11, 12}, {}, texts, kinds)
     check('an issue older than the one pull request it names is not its follow-up', not spec['arrows'] and need, spec['arrows'])
+    live[30] = rec(30, 'PR', 'added in the same run')
+    live[31] = rec(31, 'ISSUE', 'names an old and a newly added pull request')
+    texts[31] = ['See #30; #11 did the same.']
+    spec, need, _ = revise.spec_for('o/r', live, [30, 31], {10, 11, 12}, {}, texts, {**kinds, 30: 'PR'})
+    check('a pull request added in the same run counts: two named, no follow-up of the old one',
+          {'from': 11, 'to': 31, 'kind': 'follow-up'} not in spec['arrows'] and any(x.startswith('#31') for x in need), spec['arrows'])
 
 
 def test_merge_text():
@@ -297,6 +303,14 @@ def test_push_hidden_change():
     check('push: the same push with no undeclared change is kept, hidden 0', p is not None and push.HIDDEN.get(id(p), 0) < 1, p and push.HIDDEN.get(id(p)))
 
 
+def test_legend_reach():
+    import frames
+    doc, _ = small_chart()                                 # frames at y 200-700, right edges 740 and 1320
+    reach = lambda leg: frames.legend_reach(doc, leg, 60)
+    check('legend: boxes and frames far below its rows do not push it', reach((1000, 0, 100, 100)) is None)
+    check('legend: a frame in its rows does', reach((1000, 200, 100, 100)) == 1320, reach((1000, 200, 100, 100)))
+
+
 if __name__ == '__main__':
     test_dom()
     test_evidence()
@@ -309,5 +323,6 @@ if __name__ == '__main__':
     test_move_with_grow()
     test_fit_only()
     test_push_hidden_change()
+    test_legend_reach()
     print('test_lineage: %s' % ('OK' if not BAD else 'FAILED: ' + '; '.join(BAD)))
     sys.exit(1 if BAD else 0)

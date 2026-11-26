@@ -101,6 +101,8 @@ def ref_pattern(owner, name, b):
 
 NEGATION = re.compile(r'(?:\b(?:not|no longer|never|without|instead of|remove[sd]?|drop(?:ped|s)?|rather than)\b[^.;]{0,12}|["\'`\u201c\u2018])\s*$', re.I)
 SUBJECT = re.compile(r'#(\d+)\)?\s*:?\s*$')
+# a phrase inside a "which ..." clause is about the item the clause hangs on: "Follow-up to #X, which implemented the part of #B"
+RELATIVE = re.compile(r'#(\d+)\)?[^.;#]*?\bwhich\b[^.;]*$', re.I)
 # a participle after a determiner is an adjective, not a verb: "the closed PR #B", "a fixed issue #B", "the resolved #B"
 ADJECTIVE = re.compile(r'\b(?:the|a|an|this|that|these|those|its|their|our|both|already|now)\s+$', re.I)
 PARTICIPLE = re.compile(r'\w+ed\b', re.I)
@@ -123,7 +125,7 @@ def match(sentence, a, b, kinds, owner, name):
             continue
         for m in re.finditer(phrase + LIST + ref, sentence, re.I):
             before = sentence[:m.start()]
-            subj = SUBJECT.search(before)
+            subj = SUBJECT.search(before) or RELATIVE.search(before)
             if NEGATION.search(before) or (subj and int(subj.group(1)) != a):
                 continue
             if PARTICIPLE.match(m.group(0)) and ADJECTIVE.search(before):
@@ -170,6 +172,8 @@ SELFTEST = [
     (1, 4, 'Re-lands #4, which was reverted.', ('revised by', 4, 1)),
     (4, 2, 'Part of #2, does not close it.', ('work done by', 2, 4)),
     (3, 5, 'Child of #5', ('child', 5, 3)),
+    (3, 2, 'Follow-up to #4, which implemented #5 and the replay part of #2.', None),
+    (3, 4, 'Follow-up to #4, which implemented #5 and the replay part of #2.', ('follow-up', 4, 3)),
     (3, 2, 'Closing as a duplicate of #2.', ('duplicate of', 3, 2)),
     (1, 2, 'Duplicate of #2.', None),
     (3, 2, 'Depends on acme/shop#2.', ('depends on', 3, 2)),
