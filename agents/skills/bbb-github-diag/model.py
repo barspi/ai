@@ -223,15 +223,15 @@ def timed(name):
         v[1] += time.perf_counter() - t
 
 
-def _route_one(sc, p):
+def _route_one(sc, p, k=None):
     """route.route_labelled for one Pending, or None (no path, or a box that is not drawn). An arrow routed again is never made
-    crazier than its old path while a calmer candidate exists (route_labelled's old)."""
+    crazier than its old path while a calmer candidate exists (route_labelled's old). k: route_labelled's k."""
     if p.a not in sc.boxes or p.b not in sc.boxes:
         return None
     import time
     t = time.perf_counter()
     try:
-        return route.route_labelled(sc, p.a, p.b, p.kind, *p.sides, old=_old_path(p))
+        return route.route_labelled(sc, p.a, p.b, p.kind, *p.sides, old=_old_path(p), k=k)
     finally:
         rt = ROUTE_TIME.setdefault((p.a, p.b), [0, 0.0])
         rt[0] += 1
@@ -333,7 +333,7 @@ def scene(doc, keep_out=()):
     return sc
 
 
-def route_arrows(doc, pending, keep_out=(), keep_old=False):
+def route_arrows(doc, pending, keep_out=(), keep_old=False, k=None):
     """Route every Pending arrow in the picture as it is, the most important first (draw.IMPORTANCE), then the shortest, each in the
     picture with the ones before it. Each path must leave room for its label (route.route_labelled: the cheapest of a few cheapest
     that has room, else the cheapest). An arrow between two boxes of one frame stays in that frame: when the frame has no room for
@@ -346,7 +346,8 @@ def route_arrows(doc, pending, keep_out=(), keep_old=False):
     It becomes a note on its tail box ("Related: #N.", draw.LOW_NOTE; svg_state.add_note, where there is room) and goes into the
     metadata's "nopath" with the reason (Routed.noted). An arrow that is drawn and not routed now is never touched by this.
     Then the arrows that had no room for their label are tried once more in the finished picture (retry_short), and finish():
-    jump arcs, labels. Changes doc; returns a Routed. The document holds no slot of this call afterwards."""
+    jump arcs, labels. Changes doc; returns a Routed. The document holds no slot of this call afterwards.
+    k: the candidates per arrow in place of route.K_PATHS (a second chance passes route.K_RETRY)."""
     import draw
     sc = scene(doc, keep_out)
     queue = _by_importance(pending, sc)
@@ -367,7 +368,7 @@ def route_arrows(doc, pending, keep_out=(), keep_old=False):
             got = take_out(doc, [el])
             p = got[0]._replace(sides=p.sides, pin=p.pin, keep=p.keep)
             sc = scene(doc, keep_out)
-        res = _route_one(sc, p)
+        res = _route_one(sc, p, k)
         if res and not p.keep and draw.IMPORTANCE.get(p.kind, 2) == 1 and route.is_crazy(res[0]):
             noted.append((p.a, p.b, p.kind))              # not worth a crazy path: a note instead (docstring)
             drop_slot(doc, p)
@@ -442,7 +443,7 @@ def retry_short(doc, routed, keep_out=(), kinds=None):
             continue
         got = take_out(doc, [el])
         sc = scene(doc, keep_out)
-        res = _route_one(sc, got[0]) if got else None
+        res = _route_one(sc, got[0], route.K_RETRY) if got else None    # a second chance: K_RETRY candidates
         if res and res[2]:
             _fill(doc, sc, got[0], res)
             routed[k] = (a, b, len(res[0]) - 2, True)
@@ -519,14 +520,20 @@ def finish(doc, pairs, room=True):
     return none
 
 
-def invalid(doc):
+def invalid(doc, only=None):
     """{path element: why} of every arrow that is not valid as drawn, in the order of the arrows layer: an end that touches no box, a
     run that leaves the frame its two boxes are in, a run through a box, or a run closer than 14px beside another arrow or on top of
-    it (the later one of the two; on top of an arrow that shares its tail box or its tip box is a fork's trunk, and valid)."""
+    it (the later one of the two; on top of an arrow that shares its tail box or its tip box is a fork's trunk, and valid).
+    only: a set of path elements; then only those are judged, each against every arrow (of a too-close pair, the one in `only`),
+    for a caller that changed just them (push.keep_shapes)."""
     sc, _ = read(doc)
     arrows = [(p, dom.points(p)) for p in doc.arrows()]
+    judged = None if only is None else {id(p) for p in only}
     out, box_ends = {}, {}
     for p, pts in arrows:
+        if judged is not None and id(p) not in judged:
+            box_ends[id(p)] = [next((n for n, r in sc.boxes.items() if _side(q, r)), None) for q in (pts[0], pts[-1])] if pts else [None, None]
+            continue
         if not pts:
             out[p] = 'an end touches no box'
             box_ends[id(p)] = [None, None]
@@ -546,14 +553,26 @@ def invalid(doc):
                    (o == 'v' and x + 1 < c < x + w - 1 and lo < y + h - 1 and hi > y + 1) for o, c, lo, hi in route.segments(pts)):
                 out[p] = 'runs through a box'
                 break
-    seen = []
-    for p, pts in arrows:
-        for o, c, lo, hi in route.segments(pts):
-            for k, (o2, c2, lo2, hi2) in seen:
-                fork = None not in box_ends[id(p)] and (box_ends[id(p)][0] == box_ends[k][0] or box_ends[id(p)][1] == box_ends[k][1])
-                if o == o2 and min(hi, hi2) - max(lo, lo2) > 20 and abs(c - c2) < 13.5 and (abs(c - c2) > 0.5 or not fork):
-                    out.setdefault(p, 'runs closer than 14px beside another arrow, or on top of it')
-        seen += [(id(p), sg) for sg in route.segments(pts)]
+    def close(p, q, sg, sg2):
+        o, c, lo, hi = sg
+        o2, c2, lo2, hi2 = sg2
+        fork = None not in box_ends[id(p)] and (box_ends[id(p)][0] == box_ends[q][0] or box_ends[id(p)][1] == box_ends[q][1])
+        return o == o2 and min(hi, hi2) - max(lo, lo2) > 20 and abs(c - c2) < 13.5 and (abs(c - c2) > 0.5 or not fork)
+    why = 'runs closer than 14px beside another arrow, or on top of it'
+    if judged is not None:                                 # each judged arrow against every other: judged x all, not all x all
+        segs = [(id(q), route.segments(qs)) for q, qs in arrows]
+        for p, pts in arrows:
+            if id(p) in judged and p not in out and any(close(p, q, sg, sg2) for sg in route.segments(pts)
+                                                        for q, s2 in segs if q != id(p) for sg2 in s2):
+                out[p] = why
+    else:
+        seen = []
+        for p, pts in arrows:
+            for sg in route.segments(pts):
+                for k, sg2 in seen:
+                    if close(p, k, sg, sg2):
+                        out.setdefault(p, why)
+            seen += [(id(p), sg) for sg in route.segments(pts)]
     order = {id(p): i for i, (p, _) in enumerate(arrows)}
     return dict(sorted(out.items(), key=lambda kv: order[id(kv[0])]))
 

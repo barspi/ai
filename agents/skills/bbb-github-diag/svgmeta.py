@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""The facts a lineage SVG keeps about itself, beside what it draws. The SVG is the only file of a diagram: no snapshot, no notes file.
+"""The facts a lineage SVG keeps about itself, beside what it draws. The SVG holds every fact of a diagram: no snapshot file. The one
+other file a diagram may have is its optional instructions for the agent, NAME_INSTRUCTIONS.md (SKILL.md, "Diagram instructions").
+Optional steps keep their settings here too (assigned.py: keys "assign", "assigned", "groups").
 
 Every script reads and writes these facts through this module; nobody edits them by hand. Browsers ignore them, so the picture, the find
 box and the pop-ups are unchanged.

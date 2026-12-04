@@ -12,7 +12,8 @@ push_box, the cascade. The picture is turned so that `side` is the bottom (frame
 blocks are the boxes and the frames that sit directly in the pushed box's frame (its container; the whole page when it has none);
 a frame block carries what it holds. A moving block pushes every block after it on its way that overlaps it across the push
 (more than frames.TOUCH px): that block keeps the gap it had, but no more than GAP px of it when no arrow runs through the gap
-across the push (a lane), so a far block takes less of the push, and one past GAP + d not at all. When a block would come nearer
+across the push (a lane), so a far block takes less of the push, and one past GAP + d not at all; but never less than the room
+the label of an arrow that runs along the push through the whole gap needs (label_room; at most the gap it had). When a block would come nearer
 than BOTTOM_PAD px (or the pad it had, if less) to the container's border, the container grows on that side by frames.grow: what
 lies beyond it moves rigidly, the frames that hold it grow. Arrows: one with both ends on boxes moved by the same amount moves
 with them, label and jump arcs included; one with an end on a moved box keeps its shape: the end stretch grows or shrinks when
@@ -81,10 +82,20 @@ def _innermost(rects, r, skip=None):
     return min(hold, key=lambda k: rects[k][2] * rects[k][3]) if hold else None
 
 
-def cascade(blocks, start, d, lanes=()):
+HEAD = 11.0                 # px of an arrow's head (model.off_middle measures the shaft to its base)
+
+
+def label_room(kind):
+    """px of straight shaft an arrow of this kind needs to carry its label: the label, route.LABEL_SHAFT each side, the head."""
+    return draw.label_width(kind) + 2 * route.LABEL_SHAFT + HEAD
+
+
+def cascade(blocks, start, d, lanes=(), along=()):
     """The shift of every block, in the turned picture (push down), when block `start` moves d down. blocks {key: (x, y, w, h)};
-    lanes: horizontal stretches (y, x0, x1) of arrows. A moving block pushes each block below it that overlaps it horizontally: that
-    block keeps its gap, but at most GAP px of it unless a lane runs through the gap. Returns {key: shift}."""
+    lanes: horizontal stretches (y, x0, x1) of arrows; along: vertical stretches (x, y0, y1, room) of arrows with the room their
+    label needs (label_room). A moving block pushes each block below it that overlaps it horizontally: that block keeps its gap, but
+    at most GAP px of it unless a lane runs through the gap; and at least the room of an arrow that runs along the push through
+    the whole gap (never more than the gap it had), so a push never leaves an arrow too short for its label. Returns {key: shift}."""
     shift, todo = {start: float(d)}, [start]
     while todo:
         k = todo.pop()
@@ -96,7 +107,10 @@ def cascade(blocks, start, d, lanes=()):
             g0 = max(0.0, q[1] - bottom)
             lo, hi = max(r[0], q[0]), min(r[0] + r[2], q[0] + q[2])
             lane = any(bottom < y < q[1] and x0 < hi and x1 > lo for y, x0, x1 in lanes)
-            need = s - max(0.0, g0 - (g0 if lane else min(g0, GAP)))
+            keep = g0 if lane else min(g0, GAP)
+            keep = max([keep] + [min(g0, room) for x, y0, y1, room in along
+                                 if lo < x < hi and y0 <= bottom + frames.ATTACH and y1 >= q[1] - frames.ATTACH])
+            need = s - max(0.0, g0 - keep)
             if need > shift.get(j, 0.0) + .01:
                 shift[j] = need
                 todo.append(j)
@@ -144,11 +158,14 @@ def push_box(doc, n, side, d):
     turn = frames._TURN[side]
     blocks = {('b', m): turn(r) for m, r in boxes.items() if _innermost(rects, r) == home}
     blocks.update({('f', k): turn(rects[k]) for k in range(len(rects)) if parent[k] == home})
-    lanes = []
+    lanes, along = [], []
     for p in doc.arrows():
         tp = [_turn_pt(side, q) for q in route.straight(dom.points(p))]
         lanes += [(q[1], min(q[0], r[0]), max(q[0], r[0])) for q, r in zip(tp, tp[1:]) if abs(q[1] - r[1]) < .01]
-    shift = cascade(blocks, start, d, lanes)
+        k = dom.key(p)
+        if k and doc.label_of(p) is not None:
+            along += [(q[0], min(q[1], r[1]), max(q[1], r[1]), label_room(k[2])) for q, r in zip(tp, tp[1:]) if abs(q[0] - r[0]) < .01]
+    shift = cascade(blocks, start, d, lanes, along)
     way = frames._WAY[side]
     moves, fmoves = {}, {}
     for (kind, key), s in shift.items():
@@ -209,13 +226,27 @@ def push_box(doc, n, side, d):
             cut.add(at)
             continue
         dom.set_points(p, new)
-        if lab is not None:
-            cx, cy = dom.label_centre(lab)
-            on = any((o == 'h' and abs(c - cy) < 1 and lo <= cx <= hi) or (o == 'v' and abs(c - cx) < 1 and lo <= cy <= hi)
-                     for o, c, lo, hi in route.segments(new))
-            if not on:
-                relabel.append((p, lab))
-    if relabel:                                              # a label left off its arrow: placed again on it, else taken off
+        relabel.append(p)
+    _relabel_off(doc, relabel)
+    nb = list(doc.box_rects().values())
+    frames.set_canvas_height(doc, max(r[1] + r[3] for r in nb) + frames.CANVAS_BOTTOM)
+    frames.set_canvas_width(doc, max(r[0] + r[2] for r in nb) + frames.CANVAS_BOTTOM)
+    return Pushed(doc, moves, grown, {tuple(c) for c in cut if c}, disp, fnames)
+
+
+def _relabel_off(doc, paths):
+    """The arrows `paths` got a new shape: a label no longer on its arrow is placed again on it, else taken off."""
+    import model
+    relabel = []
+    for p in paths:
+        lab = doc.label_of(p)
+        if lab is None:
+            continue
+        cx, cy = dom.label_centre(lab)
+        if not any((o == 'h' and abs(c - cy) < 1 and lo <= cx <= hi) or (o == 'v' and abs(c - cx) < 1 and lo <= cy <= hi)
+                   for o, c, lo, hi in route.segments(dom.points(p))):
+            relabel.append((p, lab))
+    if relabel:
         sc, _ = model.read(doc)
         for p, lab in relabel:
             at = model.arrow_at(p)
@@ -226,10 +257,31 @@ def push_box(doc, n, side, d):
                 dom.move_label(lab, got[0], got[1], got[2])
             else:
                 doc.labels_g.remove(lab)
-    nb = list(doc.box_rects().values())
-    frames.set_canvas_height(doc, max(r[1] + r[3] for r in nb) + frames.CANVAS_BOTTOM)
-    frames.set_canvas_width(doc, max(r[0] + r[2] for r in nb) + frames.CANVAS_BOTTOM)
-    return Pushed(doc, moves, grown, {tuple(c) for c in cut if c}, disp, fnames)
+
+
+def keep_shapes(doc, grown, vec):
+    """After frames.grow (grown: its Push; vec: how far it moved the boxes it moved): an arrow it cut with one end on a moved box keeps
+    its shape (reattach, as push_box does) when the stretched path is valid (model.invalid of the stretched arrows alone); a label no
+    longer on its arrow is placed again. Returns the path elements still cut, in grown.cut's order, for the caller to route again:
+    an arrow reattach cannot keep, one that is invalid stretched, one with neither end moved (frames.grow cut it for a stretch through
+    what moved or through the band the frame gained: as it was, it may still run there). The mental-map rule: a growth keeps the
+    arrows the reader knows where it can, and routes again only what it must. Changes doc."""
+    import model
+    dx, dy = vec
+    before = {n: ((r[0] - dx, r[1] - dy, r[2], r[3]) if n in grown.moved else r) for n, r in doc.box_rects().items()}
+    old = {}
+    for p in grown.cut:
+        pts = dom.points(p)
+        ends = [frames._end_box(pts[0], before), frames._end_box(pts[-1], before)] if pts else [None, None]
+        moved = [e in grown.moved for e in ends]
+        new = reattach(pts, 0 if moved[0] else -1, vec) if None not in ends and moved[0] != moved[1] else None
+        if new is not None:
+            old[p] = pts
+            dom.set_points(p, new)
+    for p in model.invalid(doc, only=set(old)) if old else ():
+        dom.set_points(p, old.pop(p))                       # invalid stretched: back as it was, and routed again
+    _relabel_off(doc, list(old))
+    return tuple(p for p in grown.cut if p not in old)
 
 
 def settle(before, pushed):
@@ -579,7 +631,7 @@ def straighten(doc, only=None):
             if el is None:
                 return None
             pend = model.take_out(t, [el], keep=[el])
-            model.route_arrows(t, pend, keep_old=True)
+            model.route_arrows(t, pend, keep_old=True, k=route.K_RETRY)    # a second chance for an arrow routed before
             el = _arrow_el(t, key)
             ok = el is not None and _better(dom.points(el), L) and _labelled(t, key)
             return t if ok else None
@@ -599,7 +651,7 @@ def report():
 
 def selftest():
     """The cascade on a column: a near box takes the whole push, a far one part of it, a box past GAP + d none; a gap with a lane is
-    kept whole. reattach keeps the shape. Prints one line per check; returns True when all pass."""
+    kept whole; a gap an arrow runs along keeps its label room. reattach keeps the shape. Prints one line per check; returns True when all pass."""
     bad = []
 
     def check(name, ok, detail=''):
@@ -614,6 +666,8 @@ def selftest():
     check('a box far below, or beside, does not move', 4 not in s and 5 not in s, s)
     s = cascade(col, 1, 40, lanes=[(75, 0, 100)])
     check('a gap an arrow runs through is kept whole', abs(s.get(2, 0) - 40) < .01, s)
+    s = cascade(col, 1, 40, along=[(50, 150, 200, 45)])
+    check('a gap an arrow runs along keeps its label room (gap 50, room 45: 38 - 5 = 33)', abs(s.get(3, 0) - 33) < .01, s)
     p = reattach([(0, 0), (100, 0), (100, 200), (300, 200)], -1, (40, 0))
     check('a tip pushed along its stretch: the stretch grows', p == [(0, 0), (100, 0), (100, 200), (340, 200)], p)
     p = reattach([(0, 0), (100, 0), (100, 200)], -1, (30, 0))

@@ -31,6 +31,9 @@ usage: selftest.py [--no-static]
 5. low_note_cases(): a low-importance arrow routed now whose path is crazy becomes a note on its tail box and a "nopath" record;
    a stronger kind, or one a push cut, is drawn.
 6. next_to_cases(): add_nodes.py puts a box joined by a strong arrow (a closing pull request) next to its `near` after a small push.
+6b. assigned_cases(): assigned.py's facts (who assigned, when, the place and group rules of the settings, none without rules), and a
+   group placed on the example: side by side in its frame, the pills in the settings' word, FAILS 0; a second run moves nothing;
+   clear() gives the pills back.
 7. finish_scope_cases(): model.finish's room and straighten passes take only the arrows the call routed.
 8. resolved_cases(): a `blocked by` arrow whose blocker is closed or merged is grey (svg_state.grey_resolved), and normal again
    once the blocker reopens; the checker accepts it.
@@ -215,6 +218,18 @@ def by_construction(tmp):
           '2. the frame below moved down only by what the gap did not absorb (frames.cascade_gap): gap %d -> %d (%s)' % (gap0, gap1, sc2.frames))
     f, w, out = checked(d2, tmp, 'grown.svg')
     check(f == 0, '2. check_diag.py after the push: FAILS 0' + ('' if f == 0 else ':\n' + out))
+    # 2. push.keep_shapes: the arrows a growth cut keep their shape (stretched) where they stay valid; the rest are routed again
+    import push as pushing
+    k0 = load(EXAMPLE)
+    g = frames.grow(k0, model.scene(k0).frames[0], 60, side='top')
+    was = {p: dom.points(p) for p in g.cut}
+    still = pushing.keep_shapes(k0, g, (0, -60))
+    kept = [p for p in g.cut if p not in still]
+    model.route_arrows(k0, model.take_out(k0, list(still), keep=list(still)))
+    f, w, out = checked(k0, tmp, 'kept.svg')
+    check(kept and all(len(route.straight(dom.points(p))) == len(route.straight(was[p])) for p in kept) and not model.invalid(k0) and f == 0,
+          '2. push.keep_shapes: %d of %d cut arrows keep their bends, the rest routed again; nothing invalid, FAILS 0%s'
+          % (len(kept), len(g.cut), '' if f == 0 else ':\n' + out))
     # 2. frames.inflate, each profile: the inflated frame keeps its crossings and orthogonality, no box changes size, a frame
     #    beside or below keeps its exact internal geometry (translated as a whole), nothing is routed
     ex = load(EXAMPLE)
@@ -278,6 +293,13 @@ def by_construction(tmp):
     got = route.route_labelled(sc4, 1, 2, 'follow-up')
     check(route.place_label(sc4, cheap, 'follow-up', shaft=route.LABEL_SHAFT) is None and got is not None and got[2]
           and got[0] != cheap, '4. the cheapest path has no room for the label; route_labelled takes the next that has (%s)' % (got,))
+    # 4. a second chance tries K_RETRY candidates, not K_PATHS: an accept test that refuses all sees at most k of them
+    seen_k: dict = {}
+    for k in (None, route.K_RETRY):
+        tried = seen_k[k] = []
+        route.route(sc4, 1, 2, '*', '*', accept=lambda p, tried=tried: tried.append(p) and False, k=k)
+    check(len(seen_k[route.K_RETRY]) <= route.K_RETRY < len(seen_k[None]),
+          '4. route(k=K_RETRY) tries at most K_RETRY candidates (%d), fewer than K_PATHS (%d)' % (len(seen_k[route.K_RETRY]), len(seen_k[None])))
     # 4. a label is never put where hops.py will draw an arc: a vertical arrow crosses the straight path in the middle
     sc5 = route.Scene({1: (0, 200, 100, 60), 2: (300, 200, 100, 60)}, arrows=[[(200, -200), (200, 600)]], bounds=(-600, -600, 3000, 3000))
     lab = route.place_label(sc5, [(100, 230), (300, 230)], 'follow-up', shaft=route.LABEL_SHAFT)
@@ -445,6 +467,62 @@ def next_to_cases(tmp):
           and 'PROBLEM' not in out and moved and max(abs(v) for v in moved.values()) <= 100 and model.count_arrows(t) == model.count_arrows(ex) + 1
           and f == 0, 'I. a closing PR lands next to its issue after a small push (%s; moved %s)' % (b, moved)
           + ('' if f == 0 and code == 0 else ':\n' + out + rep_))
+
+
+def assigned_cases(tmp):
+    """assigned.py: the facts from search nodes (who assigned, when, the place and group rules of the settings; no place and no
+    group without rules), union-find, and on the example a group of #100 and #120 (far apart): #120 lands in a row right of #100,
+    the group frame holds both and no other box, the pills carry the settings' word and place, every arrow kept, FAILS 0; a second
+    run moves nothing; clear() gives the `open` pills back."""
+    import datetime, assigned, svg_state
+    now = datetime.datetime(2026, 3, 10, tzinfo=datetime.timezone.utc)
+    ago = lambda d: (now - datetime.timedelta(days=d)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    def node(num, actor, days, comments=(), state='OPEN'):
+        return {'number': num, 'state': state,
+                'timelineItems': {'nodes': [{'createdAt': ago(days), 'actor': {'login': actor}, 'assignee': {'login': 'me'}}]},
+                'comments': {'nodes': [{'author': {'login': a}, 'createdAt': ago(1), 'body': b} for a, b in comments]}}
+    nodes = [node(1, 'lead', 2, [('lead', 'Order: 2. Ship with #2.')]), node(2, 'lead', 3),
+             node(3, 'me', 1), node(4, 'lead', 10), node(5, 'bob', 1), node(6, 'lead', 1, state='CLOSED'),
+             node(7, 'lead', 1, [('bob', 'Ship with #8.')])]
+    st = assigned.settings_of({'for': 'me', 'by': ['lead'], 'days': 7, 'word': 'NEXT', 'place': r'\bOrder:\s*(\d+)',
+                               'group': r'Ship with\s+((?:#\d+(?:\s*(?:,|and)\s*)?)+)'})
+    f = assigned.facts(nodes, st, now)
+    bare = assigned.facts(nodes, {'for': 'me', 'by': ['lead']}, now)
+    check(f['assigned'] == {1: 2, 2: None, 7: None} and f['groups'] == [[1, 2]]
+          and bare['assigned'] == {1: None, 2: None, 7: None} and bare['groups'] == [],
+          'J1. assigned.facts: assigned by a BY login in the window, open, not self; place and groups from the rules of the settings, '
+          'only in BY comments; none without rules (%s; %s)' % (f, bare))
+    try:
+        assigned.settings_of({'for': 'me', 'place': r'Order: \d+'})
+        no_group = False
+    except ValueError:
+        no_group = True
+    check(assigned.union([[1, 2], [2, 3], [5, 6]]) == [[1, 2, 3], [5, 6]] and no_group,
+          'J2. assigned.union joins groups that share an item; a rule without a group is refused')
+    ex = load(EXAMPLE)
+    n0 = model.count_arrows(ex)
+    data = {'assigned': {'100': 1, '120': 1, '102': 3}, 'groups': [[100, 120]]}
+    log, probs = [], []
+    assigned.apply(ex, data, log, probs, st)
+    r = ex.box_rects()
+    gap = assigned.inner_gap(ex, [100, 120])
+    words = {n: svg_state.kids(ex.box(n), 'text', 'pill')[0].text for n in (100, 102, 120)}
+    f1, _, out = checked(ex, tmp, 'q1.svg')
+    check(abs(r[120][1] - r[100][1]) < .5 and abs(r[120][0] - (r[100][0] + r[100][2] + gap)) < .5 and assigned.check(ex) == []
+          and words == {100: 'NEXT 1', 102: 'NEXT 3', 120: 'NEXT 1'} and model.count_arrows(ex) == n0 and f1 == 0
+          and 'next' in dom.plain(ex.box(120)).lower(),
+          'J3. a group: #120 in a row right of #100, the frame holds both and no other box, pills in the settings\' word, FAILS 0 '
+          '(%s; %s)' % (words, probs) + ('' if f1 == 0 else ':\n' + out))
+    before = ex.box_rects()
+    assigned.clear(ex)
+    assigned.apply(ex, data, [], [], st)
+    rows = sum(1 for e in ex.legend_g if e.get('data-legend') == 'assigned') if ex.legend_g is not None else 0
+    check(ex.box_rects() == before and len(assigned.group_frames(ex)) == 1 and rows in (0, 3),
+          'J4. a second run moves nothing and draws one group frame and the legend rows once (%d rows)' % rows)
+    assigned.clear(ex)
+    check(all(svg_state.pill_of(ex.box(n)) == 'open' for n in (100, 102, 120)) and assigned.groups_layer(ex) is None,
+          'J5. assigned.clear gives the `open` pills back and takes the group layer out')
 
 
 def finish_scope_cases(tmp):
@@ -634,6 +712,7 @@ def main():
         room_cases(tmp)
         low_note_cases(tmp)
         next_to_cases(tmp)
+        assigned_cases(tmp)
         finish_scope_cases(tmp)
         resolved_cases(tmp)
     print('selftest: %s' % ('OK' if not fails else '%d FAILED: %s' % (len(fails), '; '.join(f.split(':')[0] for f in fails))))

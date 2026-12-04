@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Add new boxes and arrows to an existing lineage SVG (collapsed or not). Nothing else is redrawn or moved, but for one case: a frame
-with no room grows down (frames.grow), and what lies below it moves down by as much, its cut arrows routed again.
+with no room grows down (frames.grow), and what lies below it moves down by as much, its cut arrows stretched where they stay valid
+(push.keep_shapes), else routed again.
 
 usage: add_nodes.py IN.svg OUT.svg SPEC.json [--snapshot snap.json]
 
@@ -246,21 +247,22 @@ def bottom_spot(sc, w, h, near, frame):
 
 
 def make_room(doc, frame, spot, h, near, rounds=3):
-    """Grow `frame` for the spot bottom_spot chose and settle the push before the box goes in: the arrows the push cut are routed
-    again at once (model.route_arrows; one with no path keeps its old markup). Then the spot is checked against the picture as it
+    """Grow `frame` for the spot bottom_spot chose and settle the push before the box goes in: the arrows the push cut keep their
+    shape, stretched, where they stay valid (push.keep_shapes); the others are routed again at once (model.route_arrows; one with no
+    path keeps its old markup). Then the spot is checked against the picture as it
     now is, every arrow included: when an arrow runs there, the spot moves down at most two box heights to a free place (the frame
     grows again when it must); else it stays, and add() routes again the arrows the box lands on (model.settle). The frame is found
     again by its title; when routing the cut arrows inflated it (frames.inflate moves things), the spot is chosen again. Changes
     doc; returns ((x, y), px grown in all, [PROBLEM lines])."""
-    import frames
+    import frames, push
     x, y, need = spot
     grown, problems = 0.0, []
     name = frames.name_of(doc, frame)
     for _ in range(rounds):
         if need > 0:
             frame = frames.by_name(doc, name)
-            push = frames.grow(doc, frame, need)
-            cut = model.take_out(doc, push.cut, keep=push.cut)
+            still = push.keep_shapes(doc, frames.grow(doc, frame, need), (0, need))    # grow's default side: bottom, down by need
+            cut = model.take_out(doc, still, keep=still)
             res = model.route_arrows(doc, cut)
             grown += need
             problems += ['NO PATH for #%s %s #%s after a frame grew (%s): its old path stays, and check_diag.py fails it'

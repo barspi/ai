@@ -13,6 +13,8 @@ results for one search; when it counts more, a new search starts after the last 
 Full reads (CHUNK items a query, CHUNK_WORKERS at a time): the record (refresh_meta.FIELDS, every cut connection read to its end:
 refresh_meta.complete) and the text (body, last COMMENTS comments) of the items that need them: boxes that changed, have no
 record or an old form, --add items, and new items that name a box or are named by one (the discover candidates).
+Collect (collect(), run by lineage.py after gather): a revision adds the seeds and the items their GitHub links name; the items the
+texts name are read in ONE more batch and asked about once. Deterministic, at most two reads, no model.
 A box kept in an older record form (or every box, full=True) is read again but not counted as changed: only `touched` (updatedAt
 moved) has its relations looked at again. A number GitHub does not have comes back as {'missing': True}; it never stops the run (refresh_meta.gql). Every value goes into a
 query as a GraphQL variable, never as text.
@@ -28,6 +30,7 @@ CHUNK = 30               # items per full-record query: big queries are the ones
 CHUNK_WORKERS = 4        # full-record queries in flight at once
 SEARCH_PAGE = 100        # GitHub's largest search page
 SEARCH_CAP = 1000        # GitHub gives no more results than this for one search
+COLLECT_CAP = 40         # items the seeds' GitHub links bring in at most (a seed umbrella's sub-issues); past it: candidates
 COMMENTS = 20            # last comments read with a body: what changed between two runs is in them
 REPO_RE = re.compile(r'^[\w.-]+/[\w.-]+$')
 TIME_RE = re.compile(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
@@ -103,6 +106,43 @@ def read_full(owner, name, nums):
         for part in pool.map(lambda c: _full(owner, name, c), chunks):
             out.update(part)
     return out
+
+
+def collect(owner, name, seeds, boxes, records, texts, scan=(), skip=(), cap=None):
+    """The collect step of a revision: which items it adds. Deterministic, no model, at most TWO reads from GitHub.
+    seeds: the --add items; boxes: the items drawn; records, texts: what was read already (gather reads the seeds and the changed
+    boxes), filled in place; scan: the boxes whose updatedAt moved (a re-edited text may name new items); skip: items never asked
+    about (ignored, acked).
+
+    Read 1 (usually done by gather already): the records and texts of the seeds.
+    Then, from what read 1 returned, with no network:
+      hard  = the other end of every GitHub link of a seed (relate.native: parent, sub-issues, blocked by, blocking, closed by,
+              closes) that is not drawn: added with that link as its arrow, no judgment. Past `cap` (COLLECT_CAP): candidates.
+      named = every #N or issue/pull URL (mentions.refs) in the texts of the seeds and of `scan` that is neither drawn nor hard.
+    Read 2: the records and texts of hard, named and over, in one batch (read_full), so the model sees them.
+    Nothing is expanded further: no third read, no second round. Returns (hard {m: (a, kind, b)}, named {m: [items whose text names
+    m]}, over {m: (a, kind, b)}). The one judgment left is the relation between a named item and the text that names it
+    (lineage.py asks it once, with the phrase-rule proposal: follow-up, related, references, ...)."""
+    import mentions, relate
+    cap = COLLECT_CAP if cap is None else cap
+    have = set(boxes) | set(seeds)
+    for n, (rec, tx) in read_full(owner, name, [n for n in seeds if n not in records or n not in texts]).items():
+        records[n], texts[n] = rec, tx
+    hard, over = {}, {}
+    for n in seeds:
+        for a, b, k in relate.native(n, records.get(n) or {}):
+            m = b if a == n else a
+            if m not in have and m not in hard and m not in over:
+                (hard if len(hard) < cap else over)[m] = (a, k, b)
+    named = {}
+    for n in list(seeds) + [x for x in scan if x not in seeds]:
+        for m in sorted({x for body in texts.get(n, []) for s in mentions.sentences(body or '') for x in mentions.refs(s, owner, name)}):
+            if m not in have and m not in hard and m not in over and m not in skip:
+                named.setdefault(m, []).append(n)
+    for m, (rec, tx) in read_full(owner, name, [m for m in list(hard) + list(over) + list(named) if m not in records]).items():
+        records[m], texts[m] = rec, tx
+    named = {m: v for m, v in named.items() if not (records.get(m) or {}).get('missing')}
+    return hard, named, over
 
 
 def gather(repo, doc, adds, run_start, full=False):

@@ -506,7 +506,7 @@ def _shift_legend(doc, dx):
         dom.shift(doc.legend_g, dx, 0)
 
 
-END_CLEAR = 30           # px: no crossing this close to the end of a stretch (route.END_CLEAR), so hops.py can mark it
+END_CLEAR = 20           # px: no crossing this close to the end of a stretch (route.END_CLEAR), so hops.py can mark it
 MIN_JOG = 30             # px: no new stretch shorter than this (route.MIN_JOG)
 
 

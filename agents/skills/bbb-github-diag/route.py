@@ -12,8 +12,10 @@ Scene, so it adapts to the crossings and the free space of the current diagram. 
 Rules it keeps (SKILL.md, "Hard arrows"): a path never goes under a box (26px clear) or a label (7px clear); two horizontal arrows are
 never closer than 22px (HARD_H: their 18px labels then fit one above the other with a 4px gap); two vertical arrows never closer than
 14px (HARD_V), and closer than 42px (LABEL_ROOM, room for a label between them) only at a cost per step; a frame border keeps 30px; a
-line is crossed only at a right angle, 30px or more from either of its ends (END_CLEAR); never turns within 40px of a box edge (so it
-leaves and enters straight). Costs: a step 1, a bend 30, a crossing 35, a side other than the facing one 20, a border of a frame that
+line is crossed only at a right angle, 20px or more from either of its ends (END_CLEAR); it leaves and enters its own two boxes
+straight: in the TURN_FREE zone round each of them it never turns, in front of a side it only runs straight out of (or into) that
+side, and it never passes the zone's corners (end_zone_features), so it can never come back beside its own box. A path that crosses or
+runs over itself costs SELF_CROSS_COST (the search cannot see its own path: _route and path_cost add it). Costs: a step 1, a bend 30, a crossing 35, a side other than the facing one 20, a border of a frame that
 holds neither end 60, of a frame that holds an end 75 (so leaving such a frame and coming back costs 150); a step outside every
 frame costs OUTSIDE_COST instead of 1, per 5px of length (1 now: off). An arrow whose two boxes are in the same frame is searched inside
 that frame and nowhere else (None: model.route_arrows grows the frame, frames.grow). An arrow between two frames is searched in the
@@ -39,7 +41,8 @@ HARD_H = 22         # two horizontal arrows are never closer: their labels (18px
 HARD_V = 14         # two vertical arrows are never closer (check_diag.py asks 13.5px); their labels go at different heights
 LABEL_ROOM = 42     # beside a vertical arrow closer than this there is no room for a label (half a 70px label plus LABM): it may, at
 NEAR_COST = 1       # NEAR_COST per 5px step, so a tight but short way still wins over a long detour around the picture
-END_CLEAR = 30      # no crossing closer than this to either end of a line (a bend, a tail, a tip): it would look like a touch
+END_CLEAR = 20      # no crossing closer than this to either end of a line (a bend, a tail, a tip): it would look like a touch
+SELF_CROSS_COST = 500  # per place where a path crosses, touches or runs over itself: never the cheaper way (a loop is a defect)
 TURN_COST, CROSS_COST, SIDE_COST = 30, 35, 20
 FRAME_COST = 60     # per border crossed of a frame that holds neither end: going through it costs 120
 JOG_COST = 60       # path_cost() only: a middle stretch shorter than 30px (the search cannot see stretch lengths)
@@ -50,6 +53,8 @@ OUTSIDE_COST = 1    # a step outside every frame costs this, a step inside one 1
 LAST_COST = None    # the cost of the last path _route() found
 ALT_BENDS = 2       # an alternative has at most this many bends more than the cheapest path, or it is not taken
 K_PATHS = 6         # route(accept=...) tries at most this many paths (the cheapest, then alternatives) for one that passes
+K_RETRY = 2         # the same for a second chance (model.retry_short, the push.straighten judge): the first routing already tried
+                    # K_PATHS; on the v32 replay (bench.py) most second chances ran all six with none passing, each a full A* search
 LABEL_SHAFT = 20    # px of straight shaft a label needs on each side (check_diag.py warns below it)
 RELAX_SHAFT = 3     # place_label(relaxed=True): px of shaft each side, the label off the middle, this close to other things; it
 RELAX_GAP = 2       # still covers nothing: no box, label, pill or other path under it, RELAX_GAP px clear of each and of a jump arc
@@ -194,14 +199,67 @@ def _paths(sc, a, b, sa, sb, pad, natural=None, inside=None, prove_none=False, s
         raise ValueError('BBB_ROUTER=%r: use grid or vis' % which)
 
 
-def _route(sc, a, b, sa, sb, pad, natural=None, inside=None, prove_none=False, span_a=None, span_b=None, accept=None):
+def end_zone_features(ra, rb):
+    """[(kind, (x0, y0, x1, y1))] of the TURN_FREE zone round each of the arrow's own two boxes, in the lattice's strictly-inside
+    sense: the whole zone is no-turn ('nt'); in front of a left or right side only horizontal steps ('nov': no vertical step), in front
+    of a top or bottom side only vertical ones ('noh'); the four corner squares are blocked ('blk'). A path therefore leaves a side
+    straight, runs TURN_FREE px out before its first bend, and can never come back to run beside its own box: a no-turn ring alone let
+    a path go out, round the ring's corner and back down beside the box, a loop. Both searches (_route_grid and
+    ovg) take these."""
+    t = TURN_FREE
+    out = []
+    for x, y, w, h in (ra, rb):
+        out.append(('nt', (x - t, y - t, x + w + t, y + h + t)))
+        out += [('nov', (x - t, y, x, y + h)), ('nov', (x + w, y, x + w + t, y + h)),
+                ('noh', (x, y - t, x + w, y)), ('noh', (x, y + h, x + w, y + h + t))]
+        out += [('blk', (cx, cy, cx + t, cy + t)) for cx in (x - t, x + w) for cy in (y - t, y + h)]
+    return out
+
+
+def self_crossings(pts):
+    """The places where a path crosses, touches or runs over itself: pairs of stretches that are not neighbours and meet (a vertical
+    across a horizontal, or two collinear stretches that overlap). The search sees only (point, direction), never its own path, so it
+    cannot price this: _route and path_cost charge SELF_CROSS_COST for each."""
+    segs = []
+    for p, q in zip(pts, pts[1:]):
+        if abs(p[1] - q[1]) < .01 and abs(p[0] - q[0]) > .01:
+            segs.append(('h', p[1], min(p[0], q[0]), max(p[0], q[0])))
+        elif abs(p[0] - q[0]) < .01 and abs(p[1] - q[1]) > .01:
+            segs.append(('v', p[0], min(p[1], q[1]), max(p[1], q[1])))
+    n = 0
+    for i, (o1, c1, lo1, hi1) in enumerate(segs):
+        for o2, c2, lo2, hi2 in segs[i + 2:]:
+            if o1 != o2:
+                n += lo1 - .01 <= c2 <= hi1 + .01 and lo2 - .01 <= c1 <= hi2 + .01
+            else:
+                n += abs(c1 - c2) < .01 and min(hi1, hi2) > max(lo1, lo2)
+    return n
+
+
+def _route(sc, a, b, sa, sb, pad, natural=None, inside=None, prove_none=False, span_a=None, span_b=None, accept=None, k=None):
     """One search window: the cheapest path, or with `accept` (a test on the points) the first of K_PATHS (the cheapest, then alternatives) that passes
     it and has at most ALT_BENDS bends more than the cheapest, else the cheapest (the caller learns that from accept itself). None when the window holds no path. The cost goes to
-    LAST_COST."""
+    LAST_COST. k: the number of paths to try in place of K_PATHS.
+    A path that crosses itself pays SELF_CROSS_COST per place (self_crossings): when the cheapest does, K_PATHS paths are read and
+    taken in the order of their cost with that charge (the cheapest of them is the fallback); else they come one at a time, as found,
+    and a later one that crosses itself is passed over."""
     global LAST_COST
+    n = k or K_PATHS
+    gen = _paths(sc, a, b, sa, sb, pad, natural, inside, prove_none, span_a, span_b)
+    head = next(gen, None)
+    if head is None:
+        return None
+    crossed = self_crossings(head[0])
+    if crossed:                                                  # the search's cheapest runs over itself: read the alternatives too
+        found = [(head[0], head[1] + SELF_CROSS_COST * crossed)]
+        found += [(p, c + SELF_CROSS_COST * self_crossings(p)) for p, c in itertools.islice(gen, n - 1)]
+        seq = iter(sorted(found, key=lambda pc: pc[1]))          # stable: equal costs keep the order of the search
+    else:
+        seq = itertools.chain([head], itertools.islice(gen, 0 if accept is None else n - 1))
     first = None
-    for pts, cost in itertools.islice(_paths(sc, a, b, sa, sb, pad, natural, inside, prove_none, span_a, span_b),
-                                      1 if accept is None else K_PATHS):
+    for pts, cost in seq:
+        if first is not None and not crossed and self_crossings(pts):
+            continue                                             # an alternative over itself is never worth taking
         if first is None:
             first = pts, cost
         if len(straight(pts)) > len(straight(first[0])) + ALT_BENDS:
@@ -382,9 +440,8 @@ def _route_grid(sc, a, b, sa, sb, pad, natural=None, inside=None, prove_none=Fal
         mark(blk, fx + fw - FRAME_WALL, y0 - G, x1 + G, y1 + G)
         mark(blk, x0 - G, y0 - G, x1 + G, fy + FRAME_WALL)
         mark(blk, x0 - G, fy + fh - FRAME_WALL, x1 + G, y1 + G)
-    for r in (ra, rb):                                         # leave and enter a box straight
-        x, y, w, h = r
-        mark(nt, x - TURN_FREE, y - TURN_FREE, x + w + TURN_FREE, y + h + TURN_FREE)
+    for kind, (fx0, fy0, fx1, fy1) in end_zone_features(ra, rb):   # leave and enter a box straight
+        mark({'nt': nt, 'nov': nov, 'noh': noh, 'blk': blk}[kind], fx0, fy0, fx1, fy1)
 
     nat = natural or (sa[0], sb[0])
     starts, goals = _ends(ra, rb, sa, sb, nat, span_a, span_b, x0, y0, NX, NY, lambda i, j: not blk[j * NX + i])
@@ -544,13 +601,13 @@ def frames_window(sc, a, b):
     return (min(r[0] for r in rs) - m, min(r[1] for r in rs) - m, max(r[0] + r[2] for r in rs) + m, max(r[1] + r[3] for r in rs) + m)
 
 
-def route(sc, a, b, sa='R', sb='L', pad=None, span_a=None, span_b=None, accept=None):
+def route(sc, a, b, sa='R', sb='L', pad=None, span_a=None, span_b=None, accept=None, k=None):
     """Path from side `sa` of box a to side `sb` of box b (sides R, L, T, B), or None when there is no path that keeps the rules.
     sa='*' and sb='*' let the search pick the sides: the pair that faces the other box is preferred, any other side is taken when it
     saves a bend or a crossing (an arrow to a box up and to the right leaves from the top, not from the bottom and around).
     span_a, span_b: (lo, hi), the part of that end's side the search may use (y on R or L, x on T or B); None: all of it.
     accept(points) -> bool: a test a path must pass (route_labelled() asks for room for the label); the K_PATHS cheapest paths of
-    the window are tried in cost order, and the cheapest is returned when none passes.
+    the window are tried in cost order, and the cheapest is returned when none passes. k: that many in place of K_PATHS.
 
     Where it searches. Two boxes in one frame: inside that frame, its border a hard limit, and nowhere else: None means the frame
     has no room (model.route_arrows then grows it, frames.grow). Boxes in two frames: in frames_window() (the two frames and the
@@ -560,7 +617,7 @@ def route(sc, a, b, sa='R', sb='L', pad=None, span_a=None, span_b=None, accept=N
     if sa == '*' or sb == '*':
         natural = sides_for(sc.boxes[a], sc.boxes[b])[0]
         sa, sb = ('RLTB' if sa == '*' else sa), ('RLTB' if sb == '*' else sb)
-    pin = dict(span_a=span_a, span_b=span_b, accept=accept)
+    pin = dict(span_a=span_a, span_b=span_b, accept=accept, k=k)
     fr = common_frame(sc, a, b)
     if fr:
         return _route(sc, a, b, sa, sb, 10 ** 6, natural, inside=fr, **pin)
@@ -596,7 +653,7 @@ def route_soft(sc, a, b, frame, sa='*', sb='*'):
         _route(sc, a, b, *sides, 10 ** 6, natural, prove_none=True)
 
 
-def route_labelled(sc, a, b, kind, sa='*', sb='*', w=None, h=18.0, span_a=None, span_b=None, old=None):
+def route_labelled(sc, a, b, kind, sa='*', sb='*', w=None, h=18.0, span_a=None, span_b=None, old=None, k=None):
     """route() whose path must leave room for the arrow's label: one straight stretch with the label's length plus LABEL_SHAFT px of
     shaft on each side, where the label touches no box, label, pill or other arrow (place_label with shaft=LABEL_SHAFT), and no jog
     shorter than MIN_JOG. The candidates are the cheapest path, then its alternatives (ovg.search_paths, the penalty method). Returns
@@ -605,14 +662,14 @@ def route_labelled(sc, a, b, kind, sa='*', sb='*', w=None, h=18.0, span_a=None, 
     there is no path.
     old: the path the arrow had (one routed again, not a new one). A candidate must also not be crazier than it (crazier()); when
     none passes every test, the cheapest candidate with no jog that is not crazier wins over room for the label, and only when no
-    candidate is that calm is the cheapest kept (model._fill reports it as a PROBLEM)."""
+    candidate is that calm is the cheapest kept (model._fill reports it as a PROBLEM). k: the candidates in place of K_PATHS."""
     room = lambda pts: place_label(sc, pts, kind, w, h, shaft=LABEL_SHAFT)
     seen = []
 
     def accept(p):
         seen.append(p)
         return not has_jog(p) and room(p) is not None and (old is None or not crazier(p, old))
-    pts = route(sc, a, b, sa, sb, span_a=span_a, span_b=span_b, accept=accept)
+    pts = route(sc, a, b, sa, sb, span_a=span_a, span_b=span_b, accept=accept, k=k)
     if pts is None:
         return None
     if old is not None and crazier(pts, old):
@@ -860,12 +917,14 @@ def crazier(new, old):
 def path_cost(sc, pts, a, b):
     """What the search charges for a drawn path, without the per-step closeness and side costs: 1 per 5px inside a frame and
     OUTSIDE_COST outside every frame, TURN_COST per bend, CROSS_COST per crossing with another arrow of sc, and the frame border
-    costs; and JOG_COST per jog shorter than 30px. Used to compare an old path with a new one."""
+    costs; JOG_COST per jog shorter than 30px; SELF_CROSS_COST per place where it crosses itself. Used to compare an old path with a
+    new one."""
     p = straight([tuple(x) for x in pts])
     segs = segments(p)
     cost = sum(hi - lo for _, _, lo, hi in segs) / G + TURN_COST * (len(p) - 2)
     cost += (OUTSIDE_COST - 1) * outside_length(p, sc.frames) / G
     cost += JOG_COST * sum(1 for _, _, lo, hi in segs[1:-1] if hi - lo < 30)      # a jog shorter than 30px (SKILL.md: never leave one)
+    cost += SELF_CROSS_COST * self_crossings(p)                                 # a loop: never the cheaper path
     for q in sc.arrows:
         if straight([tuple(x) for x in q]) != p:
             cost += CROSS_COST * _crossings(segs, segments(straight([tuple(x) for x in q])))
@@ -988,6 +1047,25 @@ def selftest():
     check('crazy(): a zigzag back and forth turns back twice or more and is crazy past %dpx' % CRAZY_OVERSHOOT_MULTI,
           crazy(zigzag)[1] >= CRAZY_REVERSALS and crazy(zigzag)[0] > CRAZY_OVERSHOOT_MULTI and is_crazy(zigzag), str(crazy(zigzag)))
     check('crazy(): a run shorter than CRAZY_RUN_MIN is no turn back', crazy(jog)[1] == 0, str(crazy(jog)))
+    # 12. a path over itself: out left, up round a corner, right, and back down across its own first stretch (the loop of 2026-12-04)
+    over = [(100, 230), (58, 230), (58, 165), (68, 165), (68, 1000), (400, 1000)]
+    calm = [(100, 230), (68, 230), (68, 1000), (400, 1000)]
+    check('self_crossings: the loop crosses its own first stretch once, a calm path never', self_crossings(over) == 1
+          and self_crossings(calm) == 0, '%s %s' % (self_crossings(over), self_crossings(calm)))
+    s12 = Sc({1: (100, 200, 200, 100), 2: (400, 950, 200, 100)})
+    check('path_cost: a path over itself costs SELF_CROSS_COST more', path_cost(s12, over, 1, 2) - path_cost(s12, calm, 1, 2)
+          >= SELF_CROSS_COST, '%s vs %s' % (path_cost(s12, over, 1, 2), path_cost(s12, calm, 1, 2)))
+    # 13. the zone round the own box: another arrow enters the left side of box 1 with a step close to it, so its only crossing
+    #     place clear of both its ends lies in front of box 1. The path must not run down beside box 1 to reach it (nor loop to it):
+    #     it goes out to the edge of the zone and straight down, crossing the other arrow END_CLEAR from its step (2 bends). Under
+    #     the old rules (END_CLEAR 30, a no-turn ring only) it went up round the top of box 1 and down its far side (4 bends).
+    A13, C13 = (500, 500, 200, 100), (500, 1000, 200, 100)
+    other = [(200, 580), (440, 580), (440, 560), (500, 560)]
+    p = route(Sc({1: A13, 2: C13}, arrows=[other]), 1, 2, 'L', '*')
+    hug = [s for s in segments(p or []) if s[0] == 'v' and A13[0] - TURN_FREE < s[1] < A13[0] and s[2] < A13[1] + A13[3]
+           and s[3] > A13[1]]
+    check('out to the edge of the zone and straight down: 2 bends, never beside its own box inside the zone, never over itself',
+          p is not None and not hug and self_crossings(p) == 0 and len(straight(p)) == 4, 'path %s' % (p,))
     print('route self-test %s' % ('OK' if not bad else 'FAILED: %d' % len(bad)))
     if bad:
         sys.exit(1)

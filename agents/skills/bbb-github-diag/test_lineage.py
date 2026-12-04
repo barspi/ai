@@ -255,15 +255,15 @@ def test_one_pr_follow_up():
 def test_merge_text():
     import svg_state
     from check_diag import width
-    full = 'merge 2faa8d430 (op-transactility, ar)'
-    check('merge line: both authors when they fit', svg_state.merge_text('2faa8d430', ['op-transactility', 'ar'], 400) == full)
-    t = svg_state.merge_text('2faa8d430', ['op-transactility', 'ar'], width('mono', full) - 1)
-    check('merge line: no et al. that is wider than both authors', t == 'merge 2faa8d430', t)
-    two = 'merge 0caae416a (syedmustufa, op-transactility)'
-    t = svg_state.merge_text('0caae416a', ['syedmustufa', 'op-transactility'], width('mono', two) - 1)
-    check('merge line: the first et al. when both do not fit', t == 'merge 0caae416a (syedmustufa et al.)', t)
-    t = svg_state.merge_text('0caae416a', ['syedmustufa', 'a', 'b'], width('mono', 'merge 0caae416a') + 1)
-    check('merge line: the hash alone when no author fits', t == 'merge 0caae416a', t)
+    full = 'merge 1a2b3c4d5 (alice-maintainer, bo)'
+    check('merge line: both authors when they fit', svg_state.merge_text('1a2b3c4d5', ['alice-maintainer', 'bo'], 400) == full)
+    t = svg_state.merge_text('1a2b3c4d5', ['alice-maintainer', 'bo'], width('mono', full) - 1)
+    check('merge line: no et al. that is wider than both authors', t == 'merge 1a2b3c4d5', t)
+    two = 'merge 9f8e7d6c5 (dana-devops, alice-maintainer)'
+    t = svg_state.merge_text('9f8e7d6c5', ['dana-devops', 'alice-maintainer'], width('mono', two) - 1)
+    check('merge line: the first et al. when both do not fit', t == 'merge 9f8e7d6c5 (dana-devops et al.)', t)
+    t = svg_state.merge_text('9f8e7d6c5', ['dana-devops', 'a', 'b'], width('mono', 'merge 9f8e7d6c5') + 1)
+    check('merge line: the hash alone when no author fits', t == 'merge 9f8e7d6c5', t)
 
 
 def test_move_with_grow():
@@ -311,7 +311,39 @@ def test_legend_reach():
     check('legend: a frame in its rows does', reach((1000, 200, 100, 100)) == 1320, reach((1000, 200, 100, 100)))
 
 
+def test_collect():
+    """evidence.collect on a fake GitHub: the seeds' links added, the #N of the seeds' and changed boxes' texts asked, two reads."""
+    import evidence
+    issue = lambda **r: {'kind': 'ISSUE', 'rel': {'parent': None, 'children': [], 'blockedBy': [], 'blocking': [], 'closedBy': [], **r}}
+    gh = {10: (issue(parent=20, closedBy=[11]), ['Seed. Found while reading #30 and #1; see https://github.com/o/r/issues/31.']),
+          20: (issue(children=[10, 21]), ['Umbrella; see #50.']),
+          21: (issue(), ['A sibling.']),
+          11: ({'kind': 'PR', 'rel': {'closes': [10, 12]}}, ['Closes #10 and #12.']),
+          12: (issue(), ['Two links away.']),
+          30: (issue(), ['Named only.']), 31: (issue(), ['Named by URL.']), 40: (issue(), ['Acked.']), 50: (issue(), ['Two away.'])}
+    reads = []
+    real = evidence.read_full
+    def fake(_o, _n, nums):
+        reads.append(sorted(nums))
+        return {m: gh.get(m, ({'missing': True}, [])) for m in nums}
+    evidence.read_full = fake
+    try:
+        records, texts = {1: issue(blocking=[12])}, {1: ['Box text, now naming #40 and #30.']}
+        hard, named, over = evidence.collect('o', 'r', [10], [1], records, texts, scan=[1], skip={40})
+        check('collect: the other end of each GitHub link of a seed is added', sorted(hard) == [11, 20], hard)
+        check('collect: nothing two links away (no third read)', not {12, 21, 50} & (set(hard) | set(named)), (hard, named))
+        check('collect: a #N or URL in a seed or changed box is asked, with who names it',
+              named.get(30) == [10, 1] and named.get(31) == [10], named)
+        check('collect: a skipped (acked) item is not asked again', 40 not in named, named)
+        check('collect: two reads, the second has every new item', reads == [[10], [11, 20, 30, 31]], reads)
+        hard, named, over = evidence.collect('o', 'r', [10], [1], {}, {}, cap=1)
+        check('collect: past the cap a hard link is a candidate', len(hard) == 1 and len(over) == 1, (hard, over))
+    finally:
+        evidence.read_full = real
+
+
 if __name__ == '__main__':
+    test_collect()
     test_dom()
     test_evidence()
     test_judgments()

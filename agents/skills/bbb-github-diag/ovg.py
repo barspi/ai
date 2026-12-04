@@ -109,7 +109,7 @@ _SOURCES = {'labels': _label, 'pills': _pill, 'arrows': _arrow}
 def _call_features(sc, a, b, inside, window):
     """The features that depend on the arrow being routed: the boxes (its own two keep OWN_BOXM, the others BOXM), the frames (a
     border keeps FPROX and costs FRAME_OWN_COST when the frame holds an end, FRAME_COST otherwise; corners are blocked), the outside of
-    the frame of an `inside` search, and the no-turn zones round its two boxes. Frames come in the grid search's order: where two
+    the frame of an `inside` search, and the straight-out zones round its two boxes (route.end_zone_features). Frames come in the grid search's order: where two
     borders share lattice points, the later one's cost holds, as there."""
     ra, rb = sc.boxes[a], sc.boxes[b]
     out = []
@@ -134,8 +134,8 @@ def _call_features(sc, a, b, inside, window):
         wall = R.FRAME_WALL
         out += [(BLK, RECT, x0 - G, y0 - G, fx + wall, y1 + G, 1), (BLK, RECT, fx + fw - wall, y0 - G, x1 + G, y1 + G, 1),
                 (BLK, RECT, x0 - G, y0 - G, x1 + G, fy + wall, 1), (BLK, RECT, x0 - G, fy + fh - wall, x1 + G, y1 + G, 1)]
-    t = R.TURN_FREE                              # leave and enter a box straight
-    out += [(NT, RECT, x - t, y - t, x + w + t, y + h + t, 1) for x, y, w, h in (ra, rb)]
+    kinds = {'nt': NT, 'nov': NOV, 'noh': NOH, 'blk': BLK}    # leave and enter a box straight (route.end_zone_features)
+    out += [(kinds[k], RECT) + rect + (1,) for k, rect in R.end_zone_features(ra, rb)]
     return out
 
 

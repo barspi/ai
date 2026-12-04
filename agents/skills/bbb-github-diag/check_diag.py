@@ -6,7 +6,7 @@ lineage.py checks the diagram it wrote without reading it again.
 FAIL means broken: frames, boxes or labels that overlap (a label over a box, a path or another label), a label layer painted before
 the arrows, a box across a frame border, a path through a box, a tip or a tail off its box, an unmarked crossing, two paths on top of
 each other, an arrow that leaves the frame its two boxes are in, text past its limit, a label on no arrow, a metadata or content
-error. WARN is cosmetic and carries its measure: a label shaft under 20px, a label off centre, parallel lines closer than 13.5px, a
+error, a group frame (assigned.py) that misses a member or holds another box. WARN is cosmetic and carries its measure: a label shaft under 20px, a label off centre, parallel lines closer than 13.5px, a
 short jog, crossing slots, a far legend. The last two lines are `WARNS n` and `FAILS n`.
 With old.svg (the frozen previous revision) the `new` pills must be on exactly the boxes added since; with --keep-new, also on the
 boxes that had one in old.svg.
@@ -392,6 +392,9 @@ def check(doc, old=None, keep_new=False):
              % (e.arrow.a, e.arrow.b, f.arrow.a, f.arrow.b, e.side, e.box))
     for f in rules.review(doc):        # arrows a person should look at again: asked, never failed (rules.py review)
         p('ASK %s: %s' % (f['check'], f['message']))
+    import assigned                    # a group frame holds all its members and no other box (assigned.py)
+    for msg in assigned.check(doc):
+        fail(msg)
     p('WARNS %d' % count['warns'])
     p('FAILS %d' % count['fails'])
     return out, count['fails'], count['warns']

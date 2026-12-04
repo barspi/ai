@@ -5,10 +5,18 @@ step.
 
 usage: lineage.py OLD.svg NEW.svg [--add N[,N...]] [--answers FILE] [--keep-new] [--refresh] [--full] [--repo OWNER/NAME]
 
+Assigned items and groups (assigned.py) are drawn when the metadata block has their settings (key "assign"); they are set once with
+`assigned.py IN OUT --for LOGIN ...` (its docstring has the rules) and used by every later run.
+
 1. evidence (evidence.py): the updatedAt of every box and --add item plus the items updated since the last run, then the full records
    and texts of only what changed or is new (chunks in parallel). Kept in TMP/NEW.evidence.json with a key (the old file's sha256,
    the repository, the --add items): a run with --answers reads it instead of GitHub when the key matches and it is younger than
    EVIDENCE_MAX_AGE (--refresh reads GitHub again).
+1b. collect (evidence.collect; deterministic, no model, at most one more GitHub read): the --add items are seeds; the other end of
+   each of their GitHub links is added with that link as its arrow (no judgment); every #N in the texts of the seeds and of the
+   boxes whose updatedAt moved that is not drawn is read in one batch and becomes a candidate question. The model answers once:
+   for each candidate, the relation to the text that names it ("add" + "arrows"), or "ack" (not drawn). An "add" answer is not a
+   seed: there is no second round. An acked candidate is kept in the metadata ("acks") and not asked again.
 2. judgments: everything the rules cannot settle, in ONE list with stable ids, written to TMP/NEW.questions.json and printed: --add
    items nothing links to a box, discover candidates (new on GitHub, naming a box or named by one: with the sentences that name it
    and the word the phrase rules propose), the frame of an added box whose only arrows go to a root, and refresh lines that need a
@@ -22,6 +30,8 @@ usage: lineage.py OLD.svg NEW.svg [--add N[,N...]] [--answers FILE] [--keep-new]
 3. the work, in this process, on the diagram in memory: the old file is parsed ONCE into a DOM (dom.py) and every step changes its
    elements and attributes: new revision (new_revision.make), refresh (refresh_meta.apply_live), the new boxes and their arrows
    (add_nodes.add), the relations their texts state (relate.missing), the added boxes refreshed like the others (notes, marks), the
+   assigned items and groups (assigned.py: its pills are taken off right after the new revision, so the refresh reads state
+   words; one GitHub read after the judgments; pills, group places, group frames and legend rows after the added boxes), the
    records and the metadata block, grey blocked-by arrows. The file is written once.
 4. check_diag.check on the document in memory (and on the old one, for the `new` pills).
 5. the report: what changed, PROBLEM lines, the checker's counts, and the seconds of every step, GitHub call, routing and the work
@@ -34,7 +44,7 @@ import argparse, contextlib, hashlib, io, json, os, re, sys, tempfile, time, tra
 sys.pycache_prefix = os.path.join(tempfile.gettempdir(), 'bbb-github-diag-pycache')
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import dom, model, svgmeta
+import assigned, dom, model, svgmeta
 
 T0 = time.perf_counter()
 STEPS = []                  # (step, seconds)
@@ -117,7 +127,8 @@ def candidate_question(line, texts, doc, boxes, kinds, repo):
     return {'id': qid('candidate', n), 'kind': 'candidate', 'item': n,
             'line': 'new on GitHub, not a box: ' + UNTRUSTED + line,
             'evidence': naming(n, texts, doc, boxes, kinds, repo),
-            'answer': 'add it ("add": [%d], and "arrows" when the phrase rules propose none), or "ack": ["%s"]' % (n, qid('candidate', n))}
+            'answer': 'add it ("add": [%d], its relation in "arrows", and "frames" when its topic is not the frame the rule picks), '
+                      'or "ack": ["%s"]' % (n, qid('candidate', n))}
 
 
 def questions(need, cand, rep, frames_ask, answers, acked, adds=()):
@@ -130,7 +141,7 @@ def questions(need, cand, rep, frames_ask, answers, acked, adds=()):
         q = qid('add', n)
         if n not in set(answers.get('skip', [])) | answered_arrow and q not in ack:
             out.append({'id': q, 'kind': 'add', 'item': n, 'line': line, 'evidence': ev,
-                        'answer': 'an arrow in "arrows", or "skip": [%d]' % n})
+                        'answer': 'an arrow in "arrows" (and "frames" when its topic is not the frame the rule picks), or "skip": [%d]' % n})
     out += [c for c in cand if c['item'] not in settled and c['id'] not in ack]
     for n, line in frames_ask:
         q = qid('frame', n)
@@ -166,7 +177,9 @@ def main(o, state):
         doc = old.copy()                                          # the new revision; old stays as it was (the checker's pills)
     with step('new revision (pills, page scripts, header)'):
         state['log_rev'] = new_revision.make(doc, o.keep_new)
+        assigned.clear(doc)                                       # the `open` pill back: the refresh reads state words
     meta0 = svgmeta.read(doc) or {}
+    q_set = dict(meta0.get('assign') or {})
     link = next((m for m in (re.match(r'https://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+$', h or '') for h in doc.links()) if m), None)
     repo = o.repo or meta0.get('repo') or (link.group(1) if link else None)
     if not repo or not evidence.REPO_RE.match(repo):
@@ -190,23 +203,30 @@ def main(o, state):
         if kept and kept.get('key') == key and age < EVIDENCE_MAX_AGE:
             ev = evidence.load(kept)
             state['ev_from'] = 'kept file %s (read %s)' % (ev_path, ev['run_start'])
-            more = [n for n in adds if n not in ev['records']]
-            if more:                                              # an item the answers add and the first run did not read
-                for n, (rec, tx) in evidence._full(owner, name, more).items():
-                    ev['records'][n], ev['texts'][n] = rec, tx
-                ev['gh'] = ev.get('gh', []) + [list(c) for c in refresh_meta.GH_CALLS]
         else:
             why = '' if not kept else ' (the kept file is %s)' % ('of another old file, repository or --add' if kept.get('key') != key
                                                                   else 'older than %d h' % (EVIDENCE_MAX_AGE // 3600))
             ev = evidence.load(evidence.gather(repo, doc, adds, run_start, full=o.full))
             ev['key'] = key
             state['ev_from'] = 'GitHub' + why + (' (--full: every box read again)' if o.full else '')
-            json.dump({**ev, 'records': {str(k): v for k, v in ev['records'].items()},
-                       'texts': {str(k): v for k, v in ev['texts'].items()}}, open(ev_path, 'w'))
         state['ev'] = ev
-    live, texts, touched = ev['records'], ev['texts'], ev['touched']
     boxes = sorted(doc.boxes())
     adds = [n for n in adds if n not in boxes]
+    with step('collect: the hard links of the added items, the items the texts name'):
+        n_gh = len(refresh_meta.GH_CALLS)
+        acked0 = set(meta0.get('acks') or [])
+        skip = svgmeta.ignored_nums(meta0) | {int(a.split(':')[1]) for a in acked0 if re.match(r'candidate:\d+$', a)}
+        seeds = [n for n in cli_adds if n not in boxes]           # the answers' adds are not seeds: no second round
+        hard, named, over = evidence.collect(owner, name, seeds, boxes, ev['records'], ev['texts'], scan=ev['touched'], skip=skip)
+        unread = [n for n in adds if n not in ev['records']]      # an answer adding an item no question named
+        for n, (rec, tx) in (evidence.read_full(owner, name, unread) if unread else {}).items():
+            ev['records'][n], ev['texts'][n] = rec, tx
+        adds += [m for m in hard if m not in answers.get('skip', []) and m not in adds]
+        done += ['collected #%d: GitHub link #%d %s #%d' % ((m,) + hard[m]) for m in hard]
+        ev['gh'] = ev.get('gh', []) + [list(c) for c in refresh_meta.GH_CALLS[n_gh:]]
+        json.dump({**ev, 'records': {str(k): v for k, v in ev['records'].items()},
+                   'texts': {str(k): v for k, v in ev['texts'].items()}}, open(ev_path, 'w'))
+    live, texts, touched = ev['records'], ev['texts'], ev['touched']
     ends_ok = set(boxes) | set(adds)
     for a in answers.get('arrows', []):
         if a['from'] not in ends_ok or a['to'] not in ends_ok:
@@ -235,14 +255,13 @@ def main(o, state):
             mine = [(a['from'], a['to'], a['kind']) for a in spec['arrows'] if b['num'] in (a['from'], a['to'])]
             f, _, why = rules.frame_for(b['num'], mine, placed, meta0.get('roots', ()))
             given = given_frames.get(str(b['num']))
-            if not why.startswith('ASK'):
-                if given is not None:                             # the rule decided: a frame answer would be a placement
-                    sys.exit('answers: "frames" for #%d, but the rule places it (%s); a frame is an answer only to a frame question'
-                             % (b['num'], why))
-            elif given is not None:
-                if given not in names:
-                    sys.exit('answers: frame %r for #%d is not a frame of the diagram' % (given, b['num']))
-                b['frame'] = given
+            if given is not None:                                 # the topic of a NEW box, by the model: a frame, or a new one
+                if not isinstance(given, str) or not given.strip():
+                    sys.exit('answers: the frame of #%d is a frame title, not %r' % (b['num'], given))
+                b['frame'] = given.strip()
+                b['new_frame'] = b['frame'] not in names
+            elif not why.startswith('ASK'):
+                pass                                              # the rule places it (add_nodes.py runs rules.frame_for)
             else:
                 frames_ask.append((b['num'], '#%d: %s' % (b['num'], why)))
                 b['frame'] = None
@@ -251,6 +270,13 @@ def main(o, state):
         if stray:
             sys.exit('answers: "frames" for %s, which this run does not add' % ', '.join('#' + n for n in stray))
         cand = [candidate_question(c, texts, doc, boxes, kinds, repo) for c in ev['discover'] if re.match(r'#\d+ ', c)]
+        seen = {c['item'] for c in cand}
+        title = lambda m: '%s, %s: %s' % ((live.get(m) or {}).get('kind'), (live.get(m) or {}).get('state'), (live.get(m) or {}).get('title', ''))
+        cand += [candidate_question('#%d %s; named in the text of %s' % (m, title(m), ', '.join('#%d' % n for n in named[m])),
+                                    texts, doc, boxes, kinds, repo) for m in sorted(named) if m not in seen]
+        cand += [candidate_question('#%d %s; GitHub link #%d %s #%d, past the %d items one revision brings in'
+                                    % ((m, title(m)) + over[m] + (evidence.COLLECT_CAP,)), texts, doc, boxes, kinds, repo)
+                 for m in sorted(over) if m not in seen and m not in named]
         acked = set(meta0.get('acks') or [])
         every = {q['id'] for q in questions(need, cand, rep, frames_ask, {}, set(), adds + boxes)}
         unknown = [a for a in answers.get('ack', []) if a not in every | acked | {q['id'] for q in asked.get('questions', [])}]
@@ -261,10 +287,12 @@ def main(o, state):
         state['llm'] = os.path.getmtime(o.answers) - asked['written']
     if open_q:
         json.dump({'key': qkey, 'written': time.time(), 'old': o.old, 'new': o.new, 'adds': cli_adds, 'questions': open_q,
+                   'frames': sorted(names),                       # the titles a "frames" answer may name (or a new title)
                    'answers_format': {'add': [0], 'skip': [0], 'arrows': [{'from': 0, 'to': 0, 'kind': 'follow-up'}],
                                       'frames': {'0': 'a frame title'}, 'ack': ['question id']}},
                   open(q_path, 'w'), indent=1)
         state['open_q'] = open_q
+        state['frame_names'] = sorted(names)
         state['code'] = 3
         return
 
@@ -305,6 +333,20 @@ def main(o, state):
                 none, printed = quiet(model.finish, doc, pairs)
                 problems += [model.no_label(x) for x in none]
 
+    if q_set.get('for'):
+        with step('assigned: GitHub read, pills, groups placed and framed, legend rows'):
+            n_gh = len(refresh_meta.GH_CALLS)
+            q_data = assigned.read(owner, name, q_set)
+            ev['gh'] = ev.get('gh', []) + [list(c) for c in refresh_meta.GH_CALLS[n_gh:]]
+            q_log, q_problems = [], []
+            _, printed = quiet(assigned.apply, doc, q_data, q_log, q_problems, q_set)
+            import hops
+            hops.add_hops(doc)
+            done += q_log
+            problems += q_problems + [ln[len('PROBLEM'):].strip(' :') for ln in printed if ln.startswith('PROBLEM')]
+            assigned.save(doc, q_set, q_data)
+            model.start_paths(doc, new_only=True)
+
     with step('records, metadata block, grey blocked-by arrows'):
         for n in sorted(doc.boxes()):
             if n in live and not live[n].get('missing'):
@@ -314,7 +356,7 @@ def main(o, state):
             meta['lastRun'] = ev['run_start']
             if ev.get('head'):
                 meta['asOf'] = ev['head']
-            meta['acks'] = sorted(acked | {a for a in answers.get('ack', []) if a.startswith('refresh:')})
+            meta['acks'] = sorted(acked | {a for a in answers.get('ack', []) if a.startswith(('refresh:', 'candidate:'))})
             svgmeta.write(doc, meta)
         state['grey'] = svg_state.grey_resolved(doc)
     with step('no arrow lost, no slot left, no path crazier than at the start'):
@@ -376,6 +418,8 @@ def report(o, s, path):
             for e in q.get('evidence', []):
                 p('      %s' % e)
             p('      answer: %s' % q['answer'])
+        if s.get('frame_names'):
+            p('  frames (a "frames" answer names one of these, or a new title for a new frame): %s' % '; '.join(s['frame_names']))
     if s.get('stale_acks'):
         p('-- acks of questions this run did not ask (ignored): %s' % ', '.join(s['stale_acks']))
     probs = list(dict.fromkeys(s.get('problems', [])))
