@@ -14,6 +14,9 @@ Facts (read(), one GraphQL search, the open issues and pull requests assigned to
 - a group: a comment by one of BY on an assigned item that the group rule matches (a regular expression whose first group holds
   the #numbers of the other items) puts the item and every number it names in one group; groups that share an item are one group
   (union-find). Only the members drawn as boxes count; a group of fewer than two drawn boxes is not drawn (a PROBLEM line says so).
+  A group is history: an open assigned item is the trigger that finds it, not the condition that keeps it. apply() joins the new
+  groups with those of the metadata block (union-find again), so the frame stays when its items are closed and their pull request
+  merged. Only collapse.py --remove takes a member out of a kept group.
 The facts are kept in the metadata block too (keys "assigned", "groups"), so `assigned.py IN OUT` without --for finds them.
 
 The pill (pills()): an assigned box whose pill says `open` gets the red pill of the `new` ribbon (draw.new_pill) with the pill word
@@ -468,7 +471,9 @@ def apply(doc, data, log, problems, st=None):
     st = st or {}
     word = st.get('word') or WORD
     assigned = {int(k): v for k, v in data.get('assigned', {}).items()}
-    groups = [sorted(int(n) for n in g) for g in data.get('groups', [])]
+    kept = (svgmeta.read(doc) or {}).get('groups') or []            # the groups of earlier runs stay (module docstring: history)
+    groups = union([[int(n) for n in g] for g in kept] + [[int(n) for n in g] for g in data.get('groups', [])])
+    data['groups'] = groups                                         # save() writes the joined list
     pilled, other = pills(doc, assigned, word)
     log += ['%s pill on #%d%s' % (word, n, '' if assigned[n] is None else ' (place %d)' % assigned[n]) for n in pilled]
     problems += ['#%d is assigned but its pill is not `open`: no %s pill' % (n, word) for n in other]

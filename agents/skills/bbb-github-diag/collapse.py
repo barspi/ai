@@ -2,7 +2,7 @@
 """Collapse boxes of a lineage SVG into one-line boxes with a hover pop-up, or expand them again. Local text edits, no gh.
 
 usage: collapse.py in.svg out.svg [--set N=keywords]... [--spec spec.tsv] [--expand N,N|all]
-                                  [--moves moves.json] [--shrink-frames] [--remove N,N] [--center] [--no-cue]
+                                  [--moves moves.json] [--shrink-frames] [--remove N,N [--reason TEXT]] [--center] [--no-cue]
 
 A collapsed box keeps the first line (kind, number link, name, pill, `new` pill) and ONE line of keywords; everything under the
 separator is dropped from the box and kept in a pop-up (a full copy of the box, links included) shown on hover. The state lives
@@ -15,7 +15,9 @@ in the SVG: the first <rect> of a collapsed box carries data-collapsed="1" data-
   --moves file.json  {"boxes": {"123": 3251, ...}, "frames": {"frame title": {"y": 100, "h": 420}}}: new top y of boxes and new y/h of
                      dotted frames (plain title text). Use it for the second step, the rearrangement; this script does not decide a layout.
   --shrink-frames    pull the bottom edge of each frame up to its lowest box (+ the old bottom padding); nothing else moves
-  --remove N,N       delete boxes (and their pop-ups) from the diagram; refused while an arrow still ends on one of them
+  --remove N,N       delete boxes (and their pop-ups) and every arrow into or out of them; the boxes go into "ignored" of the
+                     metadata block, so the next revision does not propose them again
+  --reason TEXT      the reason recorded with --remove (default: "removed on request")
   --center           a straight arrow between two collapsed boxes with the same top runs through their centres (default: it keeps its old height)
   --no-cue           leave out the small "..." at the bottom right of a collapsed box
 
@@ -87,34 +89,63 @@ def expand(doc, nums):
         doc.root.remove(p)
 
 
-def remove_boxes(doc, nums):
-    """Delete boxes (and their pop-ups). Refuses when an arrow still ends on one: remove or redraw the arrow first."""
+def _ends_on(p, rect):
+    """True when the tail or the tip of arrow path p touches the box rect (3px of slack: an arrow ends on the edge)."""
+    x, y, w, h = rect
+    pts = dom.points(p)
+    return any(x - 3 <= px <= x + w + 3 and y - 3 <= py <= y + h + 3 for px, py in (pts[0], pts[-1]))
+
+
+def remove_boxes(doc, nums, reason='removed on request'):
+    """Delete boxes, their pop-ups and hover rules, and every arrow into or out of them (with its label), in one pass on the DOM.
+    An arrow belongs to a removed box by its data-from/data-to, or, in a file drawn before those attributes, by an end on the box.
+    The jump arcs are redone once at the end (an arc that hopped over a removed arrow now hops over nothing). In the metadata block
+    each removed box goes into "ignored" with the reason, so the next revision does not propose it again, and the "nopath" entries
+    that name it go. Returns log lines; a box that is a member of a delivery-group frame is reported (run assigned.py again)."""
+    import svgmeta
     rects = doc.box_rects()
     pops = doc.pops()
+    gone = set(nums)
     for n in nums:
         if n not in rects:
             sys.exit('no box #%d' % n)
-        x, y, w, h = rects[n]
-        for p in doc.arrows():
-            pts = dom.points(p)
-            for px, py in (pts[0], pts[-1]):
-                if x - 3 <= px <= x + w + 3 and y - 3 <= py <= y + h + 3:
-                    sys.exit('an arrow still ends on #%d: remove or redraw it first' % n)
+    log = ['removed #%d' % n for n in nums]
+    dropped = 0
+    for p in list(doc.arrows()):
+        k = svgmeta.arrow_of(p)
+        if (k and (k[0] in gone or k[1] in gone)) or any(_ends_on(p, rects[n]) for n in nums):
+            doc.remove_arrow(p)
+            dropped += 1
+            log.append('removed arrow %s' % ('#%d %s #%d' % (k[0], k[2], k[1]) if k else p.get('id', '(no id)')))
+    for n in nums:
         doc.root.remove(doc.box(n))
         if n in pops:
             doc.root.remove(pops[n])
+    if dropped:
+        hops.add_hops(doc)
     st = _css(doc)
     if st is not None and st.text:                         # their hover rules go too (CSS text, not markup)
         rule = re.compile(r'#n(%s):hover~#pop\1,#pop\1:hover\{[^}]*\}' % '|'.join(str(n) for n in nums))
         st.text = rule.sub('', st.text)
+    for g in doc.root.iter(dom.T('g')):                    # delivery-group frames (assigned.py) are drawn from GitHub facts
+        if g.get('class') == 'group' and gone & {int(v) for v in (g.get('data-members') or '').split(',') if v.strip().isdigit()}:
+            log.append('PROBLEM a delivery-group frame names a removed box (%s): run assigned.py again' % g.get('data-members'))
+    meta = svgmeta.read(doc)
+    if meta is not None:
+        meta['ignored'] = [x for x in meta['ignored'] if x['num'] not in gone] + [{'num': n, 'reason': reason} for n in nums]
+        meta['nopath'] = [x for x in meta['nopath'] if x['from'] not in gone and x['to'] not in gone]
+        if meta.get('groups'):                             # assigned.py keeps groups as history: a removed box leaves them
+            meta['groups'] = [g for g in ([n for n in g if n not in gone] for g in meta['groups']) if len(g) > 1]
+        svgmeta.write(doc, meta)
+    return log
 
 
-def process(doc, sets, moves=None, shrink_frames=False, cue=True, expand_nums=(), remove=(), center_pairs=False):
+def process(doc, sets, moves=None, shrink_frames=False, cue=True, expand_nums=(), remove=(), center_pairs=False,
+            reason='removed on request'):
     """The collapse, expand, move and remove of the module text, on the document. Returns log lines."""
     log = []
     if remove:
-        remove_boxes(doc, remove)
-        log += ['removed #%d' % n for n in remove]
+        log += remove_boxes(doc, remove, reason)
     box0 = {n: dict(zip('xywh', r), coll=dom.is_collapsed(b)) for n, b in doc.boxes().items() for r in [dom.box_rect(b)]}
     if expand_nums == 'all':
         expand_nums = [n for n, b in box0.items() if b['coll']]
@@ -442,7 +473,7 @@ def main():
     if len(args) < 2 or args[0].startswith('--'):
         sys.exit(__doc__)
     src, dst = args[0], args[1]
-    sets, moves, shrink, cue, exp, rem, center = {}, None, False, True, (), (), False
+    sets, moves, shrink, cue, exp, rem, center, reason = {}, None, False, True, (), (), False, 'removed on request'
     i = 2
     while i < len(args):
         a = args[i]
@@ -462,6 +493,9 @@ def main():
         elif a == '--remove':
             rem = [int(v) for v in args[i + 1].split(',')]
             i += 2
+        elif a == '--reason':
+            reason = args[i + 1]
+            i += 2
         elif a == '--moves':
             moves = json.load(open(args[i + 1], encoding='utf-8'))
             i += 2
@@ -478,7 +512,7 @@ def main():
             sys.exit('unknown option ' + a)
     doc = dom.load(src)
     before = doc.copy()
-    log = process(doc, sets, moves, shrink, cue, exp, rem, center)
+    log = process(doc, sets, moves, shrink, cue, exp, rem, center, reason)
     n, problems = settle(before, doc)
     log += ['%d arrows routed again (the collapse left them invalid)' % n] + ['PROBLEM ' + p for p in problems]
     doc.write(dst)

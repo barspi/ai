@@ -126,7 +126,8 @@ routing, the files parsed (1), and the time the answers took.
 | Script | Use |
 |---|---|
 | `build.py graph.json OUT.svg` | a first picture; `crawl.py` and `graph_from_snapshot.py` make the graph |
-| `collapse.py IN OUT --set N=keywords` | collapse a box (pop-up on hover); `--expand`, `--remove` |
+| `collapse.py IN OUT --set N=keywords` | collapse a box (pop-up on hover); `--expand` |
+| `collapse.py IN OUT --remove N,N [--reason T]` | remove boxes and every arrow into or out of them; they go into "ignored" |
 | `move.py IN OUT N@X,Y` | a place the user chose; arrows routed again, frames grow |
 | `reroute.py IN OUT A>B` · `--improve` | route arrows again; `--pin` keeps a route the user chose |
 | `extract.py IN OUT --keep N,N [--compact]` | a handout of some boxes |

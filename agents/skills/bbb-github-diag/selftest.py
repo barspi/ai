@@ -323,6 +323,14 @@ def by_construction(tmp):
     t6 = load(dst) if os.path.exists(dst) else None
     check(code == 0 and t6 is not None and not model.invalid(t6), '6. collapse.py leaves no invalid arrow (%s)' % (model.invalid(t6) if t6 is not None else out))
     dst = os.path.join(tmp, 'm_out.svg')
+    rm = os.path.join(tmp, 'rm_out.svg')                    # --remove takes the box and every arrow into or out of it, in one run
+    code, out = call(collapse, [src, rm, '--remove', '113', '--reason', 'test'])
+    t6 = load(rm) if os.path.exists(rm) else None
+    left = [svgmeta.arrow_of(p) for p in t6.arrows() if 113 in (svgmeta.arrow_of(p) or ())[:2]] if t6 is not None else None
+    meta6 = svgmeta.read(t6) if t6 is not None else None
+    check(code == 0 and t6 is not None and t6.box(113) is None and left == [] and not model.invalid(t6)
+          and (meta6 is None or 113 in svgmeta.ignored_nums(meta6)),
+          '6. collapse.py --remove drops the box, its arrows, and records it in "ignored" (%s)' % (left if t6 is not None else out))
     code, out = call(move, [src, dst, '104@700,880'])        # #104 onto the path of #103 -> #113 (not its own arrow)
     t6 = load(dst) if os.path.exists(dst) else None
     check(code == 0 and t6 is not None and not model.invalid(t6), '6. move.py routes again an arrow a moved box landed on (%s)'
@@ -523,6 +531,11 @@ def assigned_cases(tmp):
     assigned.clear(ex)
     check(all(svg_state.pill_of(ex.box(n)) == 'open' for n in (100, 102, 120)) and assigned.groups_layer(ex) is None,
           'J5. assigned.clear gives the `open` pills back and takes the group layer out')
+    assigned.save(ex, st, data)                              # a later run: both items closed, GitHub's open search finds no group
+    closed = {'assigned': {}, 'groups': []}
+    assigned.apply(ex, closed, [], [], st)
+    check(svgmeta.read(ex) is not None and closed['groups'] == [[100, 120]] and len(assigned.group_frames(ex)) == 1,
+          'J6. a group is history: its frame stays when its items are no longer open (%s)' % closed['groups'])
 
 
 def finish_scope_cases(tmp):
