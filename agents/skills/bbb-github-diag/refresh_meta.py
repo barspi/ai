@@ -48,7 +48,7 @@ FIELDS = """
 PAGED = {'Issue': {'assignees': 'login', 'labels': 'name', 'subIssues': 'number', 'blockedBy': 'number', 'blocking': 'number',
                    'closedByPullRequestsReferences': 'number'},
          'PullRequest': {'labels': 'name', 'closingIssuesReferences': 'number', 'commits': 'commit{authors(first:5){nodes{name user{login}}}}'}}
-RECORD_V = 2               # the form of a record (record_of); a box that keeps an older one is read again (evidence.py)
+RECORD_V = 3               # the form of a record (record_of); a box that keeps an older one is read again (evidence.py); 3: openedAt
 
 
 def complete(owner, name, n, d):
@@ -225,6 +225,7 @@ def record_of(d):
         'mergedBy': (d.get('mergedBy') or {}).get('login', '') if pr else '',
         'authors': authors,
         'createdAt': local_day(d.get('createdAt')),
+        'openedAt': d.get('createdAt') or '',        # the full UTC time: rules.review measures the gap between two items
         'closedAt': local_day(d.get('closedAt')), 'mergedAt': local_day(d.get('mergedAt')) if pr else '',
     }
     if not pr and d['state'] == 'CLOSED':          # why it was closed: GitHub's reason and what closed it (rules.close_verdict)

@@ -36,7 +36,9 @@ this skill decides them the same way. A rule proposes; the agent confirms agains
      stored as duplicateOf) of a box, with no arrow between them. Draw `duplicate of` from the closed issue to the one that remains.
    - number-order: a led to, follow-up, spawned or revised by arrow whose tip has a lower number than its tail. GitHub numbers the
      issues and pull requests of a repository in creation order, so the tip was opened first. It can be right (an issue filed from
-     the work of a pull request that was opened later); check the text and confirm.
+     the work of a pull request that was opened later); check the text and confirm. When one person opened both within
+     SAME_WORK_MINUTES (the full times are the records' openedAt), it is one piece of work filed in that order: a NOTE line, no
+     question. Two people, a longer gap, or a record without openedAt: ASK.
    Once the user has answered, `rules.py accept IN.svg A B CHECK "reason"` stores it in the metadata block ("accepted") and the
    review does not ask again.
 
@@ -56,6 +58,7 @@ RANK = ['closed by', 'child', 'supersedes', 'duplicate of', 'revised by', 'work 
         'led to', 'blocked by', 'depends on', 'references', 'related', 'mentioned']
 STALE_DAYS = 7          # the tail ended at least this many days before the diagram's last refresh
 FAR_FACTOR = 8.0        # and the arrow is longer than this many times the median arrow
+SAME_WORK_MINUTES = 60  # number-order: one opener, both items opened within this many minutes = one piece of work, a NOTE
 
 # (name, phrase before the reference to B, kind, direction, condition)
 # direction 'BA': the arrow goes from B to A (A is the item whose text holds the sentence); 'AB': from A to B.
@@ -405,12 +408,42 @@ def review(doc):
                         'the pull request that replaced it (add_nodes.py arrow), `related` for a duplicate issue, or record why not: '
                         'rules.py accept IN.svg %d %d supersedes-missing "reason"' % (n, r, r, n, r, r, n)})
     for (a, b, kind), length in arrows:
-        if (a, b, 'number-order') not in done and kind in ('led to', 'follow-up', 'spawned', 'revised by') and b < a:
-            out.append({'check': 'number-order', 'from': a, 'to': b, 'kind': kind, 'message':
-                        '#%d %s #%d, but #%d was opened first (lower number; opened %s and %s). Right when #%d was filed from the work '
-                        'that #%d later carried; check the text, then record it: rules.py accept IN.svg %d %d number-order "reason"' % (
-                            a, kind, b, b, gb.get('createdAt', '?'), ga.get('createdAt', '?'), b, a, a, b)})
+        if (a, b, 'number-order') in done or kind not in ('led to', 'follow-up', 'spawned', 'revised by') or b >= a:
+            continue
+        ga, gb = (bx.get(a) or {}).get('github') or {}, (bx.get(b) or {}).get('github') or {}
+        gap = _minutes_apart(ga.get('openedAt'), gb.get('openedAt'))
+        who = (ga.get('opener'), gb.get('opener'))
+        if gap is not None and who[0] and who[0] != '?' and who[0] == who[1] and gap <= SAME_WORK_MINUTES:
+            out.append({'check': 'number-order', 'from': a, 'to': b, 'kind': kind, 'ask': False, 'message':
+                        '#%d %s #%d points back in time, but %s opened both %d minutes apart: one piece of work, filed in that '
+                        'order; nothing to do' % (a, kind, b, who[0], gap)})
+            continue
+        how = ('opened by %s and %s, %s apart' % (who[1] or '?', who[0] or '?', _span(gap))) if gap is not None else \
+              'opened %s and %s' % (gb.get('createdAt', '?'), ga.get('createdAt', '?'))
+        out.append({'check': 'number-order', 'from': a, 'to': b, 'kind': kind, 'ask': True, 'message':
+                    '#%d %s #%d, but #%d was opened first (lower number; %s). Right when #%d was filed from the work that #%d '
+                    'later carried; check the text, then record it: rules.py accept IN.svg %d %d number-order "reason"' % (
+                        a, kind, b, b, how, b, a, a, b)})
     return out
+
+
+def _minutes_apart(t1, t2):
+    """Whole minutes between two GitHub timestamps (UTC, `...Z`); None when one is missing (a record older than RECORD_V 3)."""
+    try:
+        d1, d2 = (datetime.datetime.fromisoformat(t.replace('Z', '+00:00')) for t in (t1, t2))
+    except (AttributeError, ValueError):
+        return None
+    return int(abs((d1 - d2).total_seconds()) // 60)
+
+
+def _span(minutes):
+    return '%d minutes' % minutes if minutes < 120 else '%d hours' % (minutes // 60) if minutes < 2 * 24 * 60 else \
+        '%d days' % (minutes // (24 * 60))
+
+
+def review_lines(doc):
+    """The review findings as printed lines: ASK for a question to the user, NOTE for a nit that needs no answer."""
+    return ['%s %s: %s' % ('ASK' if f.get('ask', True) else 'NOTE', f['check'], f['message']) for f in review(doc)]
 
 
 # ---------------------------------------------------------------- far low arrows are not drawn
@@ -522,9 +555,9 @@ def main():
         doc.write(path)
         print('%d arrows dropped (kept in "nopath")' % len(found))
     elif cmd == 'review':
-        fs = review(doc)
-        for f in fs:
-            print('ASK %s: %s' % (f['check'], f['message']))
+        fs = review_lines(doc)
+        for line in fs:
+            print(line)
         print('%d review findings' % len(fs))
     elif cmd == 'accept':
         if len(a) != 6:

@@ -390,8 +390,8 @@ def check(doc, old=None, keep_new=False):
     for e, f in ports.crossing_pairs(doc):
         warn('#%d -> #%d and #%d -> #%d: both on the %s side of #%d, and they cross each other'
              % (e.arrow.a, e.arrow.b, f.arrow.a, f.arrow.b, e.side, e.box))
-    for f in rules.review(doc):        # arrows a person should look at again: asked, never failed (rules.py review)
-        p('ASK %s: %s' % (f['check'], f['message']))
+    for line in rules.review_lines(doc):   # arrows a person should look at again: ASK or NOTE, never failed (rules.py review)
+        p(line)
     import assigned                    # a group frame holds all its members and no other box (assigned.py)
     for msg in assigned.check(doc):
         fail(msg)

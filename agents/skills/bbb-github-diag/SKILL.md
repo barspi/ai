@@ -133,7 +133,7 @@ routing, the files parsed (1), and the time the answers took.
 | `extract.py IN OUT --keep N,N [--compact]` | a handout of some boxes |
 | `compact.py`, `ports.py`, `straighten.py`, `fit_heights.py` | close gaps, order the slots of a side, straighten Z arrows, fit collapsed boxes |
 | `svgmeta.py show|decide|ignore|nopath|drop|kind IN.svg` | the facts the file keeps |
-| `rules.py review|accept|closed|prune IN.svg` | rule findings and the user's answers to them |
+| `rules.py review|accept|closed|prune IN.svg` | rule findings (ASK lines; NOTE for a nit that needs no answer) and the user's answers to them |
 | `check_diag.py NEW.svg [OLD.svg]` | the checker alone |
 | `assigned.py IN OUT [--for LOGIN --by A,B --days N --word W --place RE --group RE ...] [--data F]` | the assigned pills and group frames alone (section above); without the flags it uses the settings in the metadata |
 | `bench.py OLD --spec CASE.json` · `OLD NEW --answers F` | the Place step on a fixed case (no GitHub), or a replay of a run; searches and seconds per caller; `--save`, `--baseline` compare two versions of the code |

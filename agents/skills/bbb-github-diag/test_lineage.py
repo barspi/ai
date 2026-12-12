@@ -68,6 +68,32 @@ def test_dom():
           dom.box_rect(t.box(3)) == (before[0] + 40, before[1] + 10, before[2], before[3]))
 
 
+def test_number_order():
+    """rules.review number-order: #2 follow-up #1 points back in time. One opener within SAME_WORK_MINUTES: a NOTE; two openers,
+    a gap of hours, or a record without openedAt: an ASK that names the two items' own openers and times (not another arrow's)."""
+    import rules
+    base, _ = small_chart()
+    model.route_arrows(base, [model.new_arrow(base, 2, 1, 'follow-up')])
+
+    def run(rec1, rec2):
+        doc = base.copy()
+        for n, rec in ((1, rec1), (2, rec2), (3, {'opener': 'zed', 'openedAt': '2025-06-01T00:00:00Z', 'createdAt': '2025-06-01'})):
+            svgmeta.set_box(doc, n, github=dict(rec, kind='ISSUE', state='open'))
+        return [x for x in rules.review_lines(doc) if ' number-order: ' in x]
+
+    one = run({'opener': 'gg', 'openedAt': '2026-11-28T01:09:00Z'}, {'opener': 'gg', 'openedAt': '2026-11-28T01:21:00Z'})
+    check('number-order: one opener, 12 minutes apart: a NOTE, no question',
+          len(one) == 1 and one[0].startswith('NOTE ') and 'gg opened both 12 minutes apart' in one[0], one)
+    two = run({'opener': 'gg', 'openedAt': '2026-11-28T01:09:00Z'}, {'opener': 'hh', 'openedAt': '2026-11-28T01:21:00Z'})
+    check('number-order: two openers: an ASK naming both, never the other arrow\'s box',
+          len(two) == 1 and two[0].startswith('ASK ') and 'opened by gg and hh, 12 minutes apart' in two[0] and 'zed' not in two[0], two)
+    far = run({'opener': 'gg', 'openedAt': '2026-11-28T01:09:00Z'}, {'opener': 'gg', 'openedAt': '2026-11-28T07:09:00Z'})
+    check('number-order: one opener, 6 hours apart: an ASK', len(far) == 1 and far[0].startswith('ASK ') and '6 hours' in far[0], far)
+    old = run({'opener': 'gg', 'createdAt': '2026-11-27'}, {'opener': 'gg', 'createdAt': '2026-11-28'})
+    check('number-order: a record without openedAt: an ASK with the two days',
+          len(old) == 1 and old[0].startswith('ASK ') and 'opened 2026-11-27 and 2026-11-28' in old[0], old)
+
+
 def fake_github(items):
     """A refresh_meta.gql that answers from items {n: (typename, updatedAt)}; it records what it was asked."""
     import refresh_meta
@@ -345,6 +371,7 @@ def test_collect():
 if __name__ == '__main__':
     test_collect()
     test_dom()
+    test_number_order()
     test_evidence()
     test_judgments()
     test_written_file()
